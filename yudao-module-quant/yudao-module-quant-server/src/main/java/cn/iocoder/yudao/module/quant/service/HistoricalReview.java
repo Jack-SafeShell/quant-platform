@@ -13,13 +13,76 @@ public final class HistoricalReview {
                         double closePrice, double openFee, double closeFee, double netProfit, String exitReason) {}
     public record Point(long time, double equity, double buyHold, double drawdownRatio) {}
     public record Month(String month, double realizedNetProfit, double realizedReturnRatio, int trades) {}
+    private static final double TOLERANCE = .00001;
+    record Trades(List<Trade> ordered, double netProfit) {}
+
     private static double number(JsonNode node, String field) {
         var value = node.path(field);
-        if (!value.isNumber() || !Double.isFinite(value.asDouble())) throw new IllegalArgumentException("Missing evidence");
+        if (!value.isNumber() || !Double.isFinite(value.asDouble())) throw new IllegalArgumentException("成交证据缺失或无效: " + field);
         return value.asDouble();
     }
     private static long timestamp(JsonNode node, String field) {
-        return OffsetDateTime.parse(node.path(field).asText().replace(' ', 'T')).toInstant().toEpochMilli();
+        var value = node.path(field);
+        if (!value.isString()) throw new IllegalArgumentException("成交时间缺失或无效: " + field);
+        return OffsetDateTime.parse(value.asString().replace(' ', 'T')).toInstant().toEpochMilli();
+    }
+
+    /** Validate the persisted result format before completion and again when reading historical tasks. */
+    static Trades validateTrades(String json, double balance, double fee, long start, long end, HistoricalMarket market) {
+        return validateTrades(JsonUtils.getObjectMapper().readTree(json), balance, fee, start, end, market);
+    }
+    static Trades validateTrades(JsonNode root, double balance, double fee, long start, long end, HistoricalMarket market) {
+        if (!Double.isFinite(balance) || balance <= 0 || !Double.isFinite(fee) || fee < 0 || fee > .01 || start >= end)
+            throw new IllegalArgumentException("回测本金、费率或区间无效");
+        // Early BTC/USDT 1h results did not include market metadata.
+        if ((!market.executionCompatible() || root.has("pair") || root.has("timeframe"))
+                && (!market.pair().equals(root.path("pair").asText()) || !market.timeframe().equals(root.path("timeframe").asText())))
+            throw new IllegalArgumentException("回测市场或周期不符");
+        var count = root.path("totalTrades");
+        var rows = root.path("trades");
+        if (!rows.isArray() || !count.isIntegralNumber() || !count.canConvertToInt() || count.asInt() != rows.size())
+            throw new IllegalArgumentException("成交数不一致");
+        List<Trade> trades = new ArrayList<>();
+        for (var t : rows) {
+            var reason = t.path("exitReason");
+            if (!reason.isString() || reason.asString().isBlank()) throw new IllegalArgumentException("成交退出原因无效");
+            String exit = reason.asString();
+            long opened = timestamp(t, "openedAt"), closed = timestamp(t, "closedAt");
+            // Freqtrade may mark a final force_exit as is_open despite providing a closing fill.
+            if (!market.pair().equals(t.path("instrument").asText()) || !t.path("isShort").isBoolean()
+                    || t.path("isShort").asBoolean() || !t.path("isOpen").isBoolean()
+                    || (t.path("isOpen").asBoolean() && (!"force_exit".equals(exit) || closed < end - market.intervalMillis())))
+                throw new IllegalArgumentException("不支持的成交市场、方向或未平仓状态");
+            if (opened < start || opened >= end || closed < opened || closed > end)
+                throw new IllegalArgumentException("成交时间不符");
+            double amount = number(t, "amount"), open = number(t, "open_rate"), close = number(t, "close_rate"),
+                    fo = number(t, "fee_open"), fc = number(t, "fee_close"), profit = number(t, "netProfit");
+            // The backtest command sets one fixed fee for both entry and exit.
+            if (amount <= 0 || open <= 0 || close <= 0 || fo != fee || fc != fee)
+                throw new IllegalArgumentException("成交数量、价格或费率不符");
+            double calculated = amount * (close * (1 - fc) - open * (1 + fo));
+            if (!Double.isFinite(calculated) || Math.abs(calculated - profit) > TOLERANCE)
+                throw new IllegalArgumentException("逐笔净收益不符");
+            trades.add(new Trade(0, opened, closed, amount, open, close, fo, fc, profit, exit));
+        }
+        trades.sort(Comparator.comparingLong(Trade::openedAt).thenComparingLong(Trade::closedAt));
+        long previousClose = start;
+        double total = 0;
+        for (int i = 0; i < trades.size(); i++) {
+            var t = trades.get(i);
+            double cost = t.amount * t.openPrice * (1 + t.openFee);
+            if (t.openedAt < previousClose || !Double.isFinite(cost) || cost > balance + total + TOLERANCE)
+                throw new IllegalArgumentException("成交重叠或资金不足");
+            previousClose = t.closedAt;
+            total += t.netProfit;
+            trades.set(i, new Trade(i + 1, t.openedAt, t.closedAt, t.amount, t.openPrice, t.closePrice,
+                    t.openFee, t.closeFee, t.netProfit, t.exitReason));
+        }
+        double tolerance = trades.isEmpty() ? 0 : TOLERANCE;
+        if (!Double.isFinite(total) || Math.abs(total - number(root, "netProfit")) > tolerance
+                || Math.abs(total / balance - number(root, "returnRatio")) > tolerance)
+            throw new IllegalArgumentException("成交净收益或收益率与汇总不一致");
+        return new Trades(trades, total);
     }
     public static Map<String, Object> calculate(String json, double balance, double fee, long start, long end,
                                                List<List<Number>> candles) {
@@ -29,45 +92,10 @@ public final class HistoricalReview {
                                                List<List<Number>> candles,HistoricalMarket market) {
         try {
             long interval = market.intervalMillis();
-            if (!Double.isFinite(balance) || balance <= 0 || !Double.isFinite(fee) || fee < 0 || fee > .01
-                    || start >= end || candles.isEmpty() || candles.size() > 8784) throw new IllegalArgumentException();
-            var root = JsonUtils.getObjectMapper().readTree(json);
-            if ((!market.executionCompatible() || root.has("pair") || root.has("timeframe"))
-                    && (!market.pair().equals(root.path("pair").asText()) || !market.timeframe().equals(root.path("timeframe").asText())))
-                throw new IllegalArgumentException();
-            if (!root.path("trades").isArray() || !root.path("totalTrades").isIntegralNumber()
-                    || root.path("totalTrades").asInt() != root.path("trades").size()) throw new IllegalArgumentException();
-            List<Trade> trades = new ArrayList<>();
-            for (var t : root.path("trades")) {
-                String exit = t.path("exitReason").asText();
-                // Freqtrade marks a final force_exit as is_open even though it provides a closing fill.
-                if (!market.pair().equals(t.path("instrument").asText()) || !t.path("isShort").isBoolean()
-                        || t.path("isShort").asBoolean() || !t.path("isOpen").isBoolean()
-                        || (t.path("isOpen").asBoolean() && !"force_exit".equals(exit))) throw new IllegalArgumentException();
-                long opened = timestamp(t, "openedAt"), closed = timestamp(t, "closedAt");
-                double amount = number(t, "amount"), open = number(t, "open_rate"), close = number(t, "close_rate"),
-                        fo = number(t, "fee_open"), fc = number(t, "fee_close"), profit = number(t, "netProfit");
-                double calculated = amount * (close * (1 - fc) - open * (1 + fo));
-                if (opened < start || opened >= end || closed < opened || closed > end || amount <= 0 || open <= 0 || close <= 0
-                        || fo < 0 || fc < 0 || fo > .01 || fc > .01
-                        || !Double.isFinite(calculated) || Math.abs(calculated - profit) > .00001)
-                    throw new IllegalArgumentException();
-                trades.add(new Trade(0, opened, closed, amount, open, close, fo, fc, profit, exit));
-            }
-            trades.sort(Comparator.comparingLong(Trade::openedAt).thenComparingLong(Trade::closedAt));
-            long previousClose = start;
-            List<Trade> ordered = new ArrayList<>();
-            double total = 0;
-            for (var t : trades) {
-                if (t.openedAt < previousClose || !Double.isFinite(t.amount*t.openPrice*(1+t.openFee))
-                        || t.amount*t.openPrice*(1+t.openFee)>balance+total+.00001) throw new IllegalArgumentException();
-                previousClose = t.closedAt;
-                total += t.netProfit;
-                ordered.add(new Trade(ordered.size()+1, t.openedAt, t.closedAt, t.amount, t.openPrice, t.closePrice,
-                        t.openFee, t.closeFee, t.netProfit, t.exitReason));
-            }
-            if (Math.abs(total - number(root, "netProfit")) > .00001
-                    || Math.abs(total / balance - number(root, "returnRatio")) > .00001) throw new IllegalArgumentException();
+            if (candles.isEmpty() || candles.size() > 8784) throw new IllegalArgumentException();
+            var trades = validateTrades(json, balance, fee, start, end, market);
+            var ordered = trades.ordered();
+            double total = trades.netProfit();
             long expected = start;
             for (var c : candles) {
                 if (c.size() != 6 || c.getFirst().longValue() != expected) throw new IllegalArgumentException();
@@ -96,7 +124,7 @@ public final class HistoricalReview {
                 double dd = (peak-equity)/peak; maxDrawdown = Math.max(maxDrawdown, dd);
                 points.add(new Point(time, equity, heldAmount*candle.get(4).doubleValue()*(1-fee), dd));
             }
-            if (next != ordered.size() || Math.abs(points.getLast().equity - balance - total) > .00001) throw new IllegalArgumentException();
+            if (next != ordered.size() || Math.abs(points.getLast().equity - balance - total) > TOLERANCE) throw new IllegalArgumentException();
             var months = new TreeMap<String, List<Trade>>();
             for (var c : candles) months.computeIfAbsent(Instant.ofEpochMilli(c.getFirst().longValue()).atOffset(ZoneOffset.UTC).toString().substring(0,7), k -> new ArrayList<>());
             for (var t : ordered) {

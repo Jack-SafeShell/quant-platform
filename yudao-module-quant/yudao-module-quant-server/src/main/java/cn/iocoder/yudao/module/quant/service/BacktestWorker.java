@@ -15,6 +15,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.channels.*;
 import java.nio.file.*;
 import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.*;
 import java.util.concurrent.*;
 
@@ -58,11 +59,15 @@ public class BacktestWorker {
             activeId = id;
             try {
                 BacktestRequest params = JsonUtils.parseObject((String) task.get("parametersJson"), BacktestRequest.class);
-                DatasetRegistry.Dataset dataset = datasets.load(params.datasetId(), LocalDate.parse(params.startDate()), LocalDate.parse(params.endDate()));
+                LocalDate start = LocalDate.parse(params.startDate()), end = LocalDate.parse(params.endDate());
+                DatasetRegistry.Dataset dataset = datasets.load(params.datasetId(), start, end);
                 if (!dataset.sha256().equals(task.get("datasetHash")) || !dataset.exchange().equals(task.get("exchangeName")) || !properties.getImage().equals(task.get("engineImage"))
                         || !dataset.pair().equals(params.pairName()) || !dataset.timeframe().equals(params.candleTimeframe()))
                     throw new IllegalArgumentException("排队期间数据或引擎版本改变，拒绝执行");
                 BacktestEngine.Output output = engine.run(new BacktestEngine.Input(id, params, dataset, (String) task.get("strategySource"), (String) task.get("strategyHash")));
+                HistoricalReview.validateTrades(output.resultJson(), params.startingBalance().doubleValue(), params.fee().doubleValue(),
+                        start.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(),
+                        end.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli(), dataset.market());
                 transaction.executeWithoutResult(status -> repository.complete(id, output));
             } catch (Exception e) {
                 // Exception text may contain paths or remote content. Never expose it to API clients.

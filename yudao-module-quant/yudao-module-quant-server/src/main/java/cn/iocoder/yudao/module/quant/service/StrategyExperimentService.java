@@ -67,7 +67,10 @@ public class StrategyExperimentService {
                 row.put("status", task.get("status"));
                 if ("SUCCEEDED".equals(task.get("status"))) {
                     var owned = backtests.find(tenant, owner, (String) task.get("taskId"));
-                    row.putAll(TradeCostSensitivity.calculate((String) owned.get("resultJson"), balance, feeBps, slippageBps));
+                    var validation = new TradeCostSensitivity.Validation((String) experiment.get("splitDate"),
+                            (String) experiment.get("validationEnd"), parameters.path("fee").decimalValue(),
+                            (String) owned.get("parametersJson"));
+                    row.putAll(TradeCostSensitivity.calculate((String) owned.get("resultJson"), balance, feeBps, slippageBps, validation));
                     row.put("artifactHash", owned.get("artifactHash"));
                 } else { row.put("available", false); row.put("reason", "VALIDATION_NOT_SUCCEEDED"); }
                 rows.add(row);

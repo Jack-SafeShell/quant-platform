@@ -127,9 +127,11 @@ public class FreqtradeBacktestEngine implements BacktestEngine {
                 if (!summary.path(field).isNumber() || !Double.isFinite(summary.path(field).asDouble())) throw new IllegalStateException("结果字段缺失或无效: " + field);
             long start = LocalDate.parse(startDate).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
             long end = LocalDate.parse(endDate).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
-            if (summary.path("backtest_start_ts").asLong() != start || summary.path("backtest_end_ts").asLong() < end - market.intervalMillis()
+            if (!summary.path("backtest_start_ts").isIntegralNumber() || !summary.path("backtest_start_ts").canConvertToLong()
+                    || !summary.path("backtest_end_ts").isIntegralNumber() || !summary.path("backtest_end_ts").canConvertToLong()
+                    || summary.path("backtest_start_ts").asLong() != start || summary.path("backtest_end_ts").asLong() < end - market.intervalMillis()
                     || summary.path("backtest_end_ts").asLong() > end) throw new IllegalStateException("回测实际区间不符");
-            if (!summary.path("total_trades").isIntegralNumber() || summary.path("total_trades").asInt() < 0
+            if (!summary.path("total_trades").isIntegralNumber() || !summary.path("total_trades").canConvertToInt()
                     || !summary.path("trades").isArray() || summary.path("trades").size() != summary.path("total_trades").asInt()) throw new IllegalStateException("成交数不一致");
             if (version == null || version.isBlank()) throw new IllegalStateException("缺少引擎版本证据");
             // The control plane persists our result protocol, not Freqtrade's export schema.
@@ -144,14 +146,21 @@ public class FreqtradeBacktestEngine implements BacktestEngine {
             normalized.put("lastCandleTime", summary.path("backtest_end_ts").asLong());
             List<Map<String, Object>> trades = new ArrayList<>();
             for (JsonNode trade : summary.path("trades")) {
-                if (!trade.path("profit_abs").isNumber() || !Double.isFinite(trade.path("profit_abs").asDouble())
-                        || !market.pair().equals(trade.path("pair").asText())) throw new IllegalStateException("成交字段无效");
+                if (!market.pair().equals(trade.path("pair").asText()) || !trade.path("is_short").isBoolean()
+                        || !trade.path("is_open").isBoolean()) throw new IllegalStateException("成交市场或状态无效");
+                for (String field : List.of("open_date", "close_date", "exit_reason"))
+                    if (!trade.path(field).isString() || trade.path(field).asString().isBlank())
+                        throw new IllegalStateException("成交字段缺失或无效: " + field);
                 var row = new LinkedHashMap<String, Object>();
                 row.put("instrument", trade.path("pair").asText()); row.put("openedAt", trade.path("open_date").asText());
-                row.put("closedAt", trade.path("close_date").asText()); row.put("netProfit", trade.path("profit_abs").decimalValue());
+                row.put("closedAt", trade.path("close_date").asText());
                 row.put("exitReason", trade.path("exit_reason").asText());
-                for (String field : List.of("amount", "open_rate", "close_rate", "fee_open", "fee_close"))
-                    if (trade.path(field).isNumber() && Double.isFinite(trade.path(field).asDouble())) row.put(field, trade.path(field).decimalValue());
+                for (String field : List.of("profit_abs", "amount", "open_rate", "close_rate", "fee_open", "fee_close")) {
+                    var value = trade.path(field);
+                    if (!value.isNumber() || !Double.isFinite(value.asDouble()))
+                        throw new IllegalStateException("成交字段缺失或无效: " + field);
+                    row.put("profit_abs".equals(field) ? "netProfit" : field, value.decimalValue());
+                }
                 row.put("isShort", trade.path("is_short").asBoolean()); row.put("isOpen", trade.path("is_open").asBoolean());
                 trades.add(row);
             }

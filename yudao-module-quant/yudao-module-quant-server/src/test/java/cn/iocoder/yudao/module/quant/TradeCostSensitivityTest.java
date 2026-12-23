@@ -47,4 +47,15 @@ class TradeCostSensitivityTest {
         var expected = new BigDecimal("10.19").divide(new BigDecimal("1009.79"), 12, java.math.RoundingMode.HALF_UP);
         assertEquals(0, expected.compareTo(value(json, 10, 0, "realizedDrawdown")));
     }
+    @Test void forceExitWithoutTaskContextAndCoercedStatusCannotProduceEstimates() {
+        for (String json : new String[]{
+                TRADE.replace("\"isOpen\":false", "\"isOpen\":true,\"exitReason\":\"force_exit\""),
+                TRADE.replace("\"isOpen\":false", "\"isOpen\":\"false\""),
+                TRADE.replace("\"isShort\":false", "\"isShort\":null"),
+                TRADE.replace("\"totalTrades\":1", "\"totalTrades\":4294967297")}) {
+            var costs = TradeCostSensitivity.calculate(json, new BigDecimal("1000"), 10, 0);
+            assertEquals(false, costs.get("available"));
+            assertFalse(costs.containsKey("adjustedNetProfit"));
+        }
+    }
 }

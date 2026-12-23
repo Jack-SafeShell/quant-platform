@@ -66,6 +66,35 @@ class HistoricalReviewTest {
         t=trade(start,start+7200000,"roi");t.put("netProfit",10);
         assertEquals(false,review(result(List.of(t),10)).get("available"));
     }
+    @Test void bindsFeesAndReturnRatioToTaskEvenWhenTradeMathIsConsistent() {
+        var t = trade(start, start + 7200000, "roi");
+        t.put("fee_open", .002); t.put("fee_close", .002); t.put("netProfit", 9.58);
+        String json = result(List.of(t), 9.58);
+        assertEquals("MISSING_OR_UNSUPPORTED_TRADE_EVIDENCE", review(json).get("reason"));
+        assertEquals(true, HistoricalReview.calculate(json, 1000, .002, start, start + 10800000, candles()).get("available"));
+        assertEquals(false, HistoricalReview.calculate(json, 2000, .002, start, start + 10800000, candles()).get("available"));
+    }
+    @Test void openForceExitRequiresAClosingFillAtTheEndOfTheRun() {
+        var t = trade(start, start + 3600000, "force_exit");
+        t.put("isOpen", true);
+        assertEquals(false, review(result(List.of(t), 9.79)).get("available"));
+        t.put("closedAt", Instant.ofEpochMilli(start + 7200000).toString());
+        assertEquals(true, review(result(List.of(t), 9.79)).get("available"));
+        t.put("closedAt", "2025-02-01 01:00:00");
+        assertEquals(false, review(result(List.of(t), 9.79)).get("available"));
+    }
+    @Test void sortsAndNumbersTradesBeforeApplyingAvailableCash() {
+        var first = trade(start, start + 3600000, "roi");
+        var second = trade(start + 3600000, start + 7200000, "exit_signal");
+        second.put("amount", 10); second.put("netProfit", 97.90);
+        var r = review(result(List.of(second, first), 107.69));
+        assertEquals(true, r.get("available"));
+        var trades = (List<HistoricalReview.Trade>) r.get("trades");
+        assertEquals(1, trades.getFirst().number());
+        assertEquals(start, trades.getFirst().openedAt());
+        assertEquals(2, trades.getLast().number());
+        assertEquals(1107.69, ((List<HistoricalReview.Point>)r.get("points")).getLast().equity(), 1e-8);
+    }
     @Test void rejectsForeignPeriodShortOpenOverlapAndUnfundedTrades() {
         var t=trade(start-3600000,start+7200000,"roi");assertEquals(false,review(result(List.of(t),9.79)).get("available"));
         t=trade(start,start+7200000,"roi");t.put("isShort",true);assertEquals(false,review(result(List.of(t),9.79)).get("available"));

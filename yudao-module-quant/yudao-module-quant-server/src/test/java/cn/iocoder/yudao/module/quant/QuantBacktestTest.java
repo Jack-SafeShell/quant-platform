@@ -224,12 +224,15 @@ class QuantBacktestTest {
         var result=s.get(1,10,id);assertEquals(true,result.get("terminal"));assertEquals("INCOMPLETE",result.get("status"));assertFalse(result.containsKey("summary"));
         assertTrue(((List<Map<String,Object>>)result.get("rows")).stream().allMatch(row->!row.containsKey("returnRatio")));
     }
-    @Test void segmentsFourHourPreviewUses240CandlesAndBindsMarket() throws Exception {
+    private void writeFourHourDataset() throws Exception {
         Path dir=root.resolve("datasets/four-hour");Files.createDirectories(dir);var candles=new ArrayList<List<Number>>();
         long begin=LocalDate.parse("2024-12-01").atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli();
         for(int i=0;i<400;i++) candles.add(List.of(begin+i*14400000L,100,105,95,101,10));
         byte[] bytes=JsonUtils.toJsonByte(candles);Files.write(dir.resolve("ETH_USDT-4h.json"),bytes);
         Files.writeString(dir.resolve("manifest.json"),JsonUtils.toJsonString(Map.of("exchange","binance","pair","ETH/USDT","timeframe","4h","tradingMode","spot","sha256",DatasetRegistry.hash(bytes),"source","fixture")));
+    }
+    @Test void segmentsFourHourPreviewUses240CandlesAndBindsMarket() throws Exception {
+        writeFourHourDataset();
         var r=new cn.iocoder.yudao.module.quant.api.backtest.HistoricalSegmentsRequest("four",versionId,parameterSetId,"four-hour","2025-01-11","2025-02-03",3);
         var s=segments();assertEquals("4h",s.preview(1,10,r).get("timeframe"));String id=s.create(1,10,r);assertEquals("ETH/USDT",((Map<?,?>)s.get(1,10,id).get("plan")).get("pair"));
         assertThrows(Exception.class,()->s.preview(1,10,new cn.iocoder.yudao.module.quant.api.backtest.HistoricalSegmentsRequest("early",versionId,parameterSetId,"four-hour","2025-01-09","2025-02-03",3)));
@@ -263,6 +266,52 @@ class QuantBacktestTest {
         assertNotEquals(costs.get("evidenceHash"), experiments.costs(1, 10, id, 10, 10).get("evidenceHash"));
         assertThrows(IllegalArgumentException.class, () -> experiments.costs(2, 10, id, 10, 5));
         assertThrows(IllegalArgumentException.class, () -> experiments.costs(1, 11, id, 10, 5));
+    }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"1h", "4h"})
+    @SuppressWarnings("unchecked")
+    void experimentCostsAndReviewAgreeOnFinalForceExit(String timeframe) throws Exception {
+        boolean fourHour = "4h".equals(timeframe);
+        if (fourHour) writeFourHourDataset();
+        String pair = fourHour ? "ETH/USDT" : "BTC/USDT";
+        var experiments = experiments();
+        String id = experiments.create(1, 10, experimentRequest("settlement", List.of(versionId, secondVersion()),
+                fourHour ? "four-hour" : "test"));
+        long end = Instant.parse("2025-01-25T00:00:00Z").toEpochMilli();
+        long lastCandle = end - (fourHour ? 14400000 : 3600000);
+        var reviews = new BacktestReviewService(service, datasets);
+        // Historical rows can predate validation at ingestion.
+        for (String task : jdbc.queryForList("SELECT task_id FROM quant_optimization_member WHERE phase='VALIDATION'", String.class)) {
+            var owned = repository.find(1, 10, task);
+            boolean settled = versionId.equals(owned.get("strategyVersionId"));
+            String result = """
+                    {"pair":"%s","timeframe":"%s","totalTrades":1,"netProfit":9.79,"returnRatio":0.00979,"maxDrawdownRatio":0,
+                     "trades":[{"instrument":"%s","isShort":false,"isOpen":true,"exitReason":"force_exit",
+                       "openedAt":"2025-01-20T00:00:00Z","closedAt":"%s","amount":1,"open_rate":100,"close_rate":110,
+                       "fee_open":0.001,"fee_close":0.001,"netProfit":9.79}]}
+                    """.formatted(pair, timeframe, pair, Instant.ofEpochMilli(settled ? lastCandle : lastCandle - 1));
+            assertTrue(repository.claim(task));
+            repository.complete(task, new BacktestEngine.Output("test", result, "hash-" + task));
+            assertEquals(settled, reviews.get(1, 10, task).get("available"));
+        }
+        var costs = experiments.costs(1, 10, id, 20, 10);
+        assertEquals(false, costs.get("autoApplied"));
+        assertEquals(costs.get("evidenceHash"), experiments.costs(1, 10, id, 20, 10).get("evidenceHash"));
+        var rows = (List<Map<String, Object>>) costs.get("rows");
+        assertEquals(2, rows.size());
+        for (var row : rows) {
+            assertEquals("hash-" + row.get("taskId"), row.get("artifactHash"));
+            if (versionId.equals(row.get("strategyVersionId"))) {
+                assertEquals(true, row.get("available"));
+                assertEquals(1, row.get("tradeCount"));
+                assertEquals(0, new BigDecimal("9.79").compareTo((BigDecimal) row.get("baseNetProfit")));
+                assertEquals(0, new BigDecimal("9.37002").compareTo((BigDecimal) row.get("adjustedNetProfit")));
+            } else {
+                assertEquals(false, row.get("available"));
+                assertEquals("MISSING_OR_UNSUPPORTED_TRADE_EVIDENCE", row.get("reason"));
+                assertFalse(row.containsKey("adjustedNetProfit"));
+            }
+        }
     }
     @Test void experimentsRollbackInvalidDataAndRejectForeignVersionsAndCapacity() throws Exception {
         var experiments = experiments(); String second = secondVersion();
@@ -446,8 +495,11 @@ class QuantBacktestTest {
     }
     @Test void durableQueueCompletesExactlyOnceAndPersistsResult() throws Exception {
         AtomicInteger calls = new AtomicInteger();
+        String result = """
+                {"totalTrades":0,"netProfit":0,"returnRatio":0,"trades":[]}
+                """.trim();
         BacktestEngine engine = new BacktestEngine() {
-            public Output run(Input input) { calls.incrementAndGet(); return new Output("test", "{\"total_trades\":0}", "digest"); }
+            public Output run(Input input) { calls.incrementAndGet(); return new Output("test", result, "digest"); }
             public void stop(String id) { }
         };
         String id = service.create(1, 10, request("run"));
@@ -455,9 +507,40 @@ class QuantBacktestTest {
         var worker = new BacktestWorker(repository, engine, datasets, properties, transactions);
         worker.tick(); worker.tick();
         assertEquals(1, calls.get()); assertEquals("SUCCEEDED", service.get(1, 10, id).get("status"));
-        assertEquals("{\"total_trades\":0}", service.get(1, 10, id).get("resultJson"));
+        assertEquals(result, service.get(1, 10, id).get("resultJson"));
+        assertEquals(true, new BacktestReviewService(service, datasets).get(1, 10, id).get("available"));
         assertFalse(service.get(1,10,id).containsKey("strategySource"));
         assertFalse(service.get(1,10,id).containsKey("ownerId"));
+    }
+    @Test void invalidTradeEvidenceFailsBeforeSavingAnySuccessResult() throws Exception {
+        String valid = """
+                {"totalTrades":1,"netProfit":9.79,"returnRatio":0.00979,"trades":[
+                  {"instrument":"BTC/USDT","openedAt":"2025-01-11 00:00:00+00:00","closedAt":"2025-01-12 00:00:00+00:00",
+                   "amount":1,"open_rate":100,"close_rate":110,"fee_open":0.001,"fee_close":0.001,
+                   "netProfit":9.79,"isShort":false,"isOpen":false,"exitReason":"roi"}]}
+                """;
+        var reviews = new BacktestReviewService(service, datasets);
+        int index = 0;
+        for (String invalid : List.of(
+                valid.replace("2025-01-11", "2025-01-10"),
+                valid.replace("2025-01-12", "2025-01-14"),
+                valid.replace("\"amount\":1,", ""),
+                valid.replace("\"open_rate\":100", "\"open_rate\":0"),
+                valid.replace("\"fee_close\":0.001", "\"fee_close\":null"),
+                valid.replace("9.79", "9.80").replace("0.00979", "0.00980"),
+                valid.replaceFirst("9[.]79", "8.79"),
+                valid.replace("0.00979", "0.0979"),
+                "{\"totalTrades\":0,\"netProfit\":0.000001,\"returnRatio\":0,\"trades\":[]}")) {
+            String id = service.create(1, 10, request("bad-result-" + index++));
+            BacktestEngine engine = new BacktestEngine() {
+                public Output run(Input input) { return new Output("test", invalid, "digest"); }
+                public void stop(String ignored) {}
+            };
+            new BacktestWorker(repository, engine, datasets, properties, transactions).tick();
+            assertEquals("FAILED", service.get(1, 10, id).get("status"), invalid);
+            assertEquals("TASK_NOT_COMPLETED", reviews.get(1, 10, id).get("reason"));
+        }
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM quant_backtest_result", Integer.class));
     }
     @Test void modifiedDatasetCannotRunAndFailureIsDurable() throws Exception {
         String id = service.create(1, 10, request("mutation"));

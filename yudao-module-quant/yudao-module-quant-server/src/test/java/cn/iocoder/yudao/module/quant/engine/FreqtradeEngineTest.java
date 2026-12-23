@@ -3,6 +3,7 @@ package cn.iocoder.yudao.module.quant.engine;
 import cn.iocoder.yudao.framework.common.util.json.JsonUtils;
 import cn.iocoder.yudao.module.quant.api.backtest.BacktestRequest;
 import cn.iocoder.yudao.module.quant.framework.QuantProperties;
+import cn.iocoder.yudao.module.quant.service.HistoricalReview;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import java.math.BigDecimal;
@@ -38,6 +39,11 @@ class FreqtradeEngineTest {
         assertEquals(1,normalized.path("schemaVersion").asInt());
         assertEquals(0,normalized.path("totalTrades").asInt());
         assertFalse(normalized.has("profit_total_abs"));
+        summary.put("total_trades", 4294967296L); writeZip(zip,summary);
+        assertThrows(IllegalStateException.class,()->FreqtradeBacktestEngine.readResult(zip,"2025-01-11","2025-01-13","2026.8"));
+        summary.put("total_trades", 0);
+        summary.put("backtest_end_ts", Instant.parse("2025-01-12T23:00:00Z").toEpochMilli() + .5); writeZip(zip,summary);
+        assertThrows(IllegalStateException.class,()->FreqtradeBacktestEngine.readResult(zip,"2025-01-11","2025-01-13","2026.8"));
         summary.put("backtest_end_ts",0); writeZip(zip,summary);
         assertThrows(IllegalStateException.class,()->FreqtradeBacktestEngine.readResult(zip,"2025-01-11","2025-01-13","2026.8"));
     }
@@ -47,6 +53,41 @@ class FreqtradeEngineTest {
         assertEquals("2026.8",FreqtradeBacktestEngine.readVersion(log));
         Files.writeString(log,"unrelated log");
         assertThrows(IllegalStateException.class,()->FreqtradeBacktestEngine.readVersion(log));
+    }
+    @Test void completeForceExitCanBeReviewedAndMissingOrCoercedFieldsAreRejected() throws Exception {
+        var trade = new LinkedHashMap<String,Object>();
+        trade.put("pair", "BTC/USDT");
+        trade.put("open_date", "2025-01-11 00:00:00+00:00");
+        trade.put("close_date", "2025-01-12 00:00:00+00:00");
+        trade.put("exit_reason", "force_exit");
+        trade.put("amount", 1); trade.put("open_rate", 100); trade.put("close_rate", 110);
+        trade.put("fee_open", .001); trade.put("fee_close", .001); trade.put("profit_abs", 9.79);
+        trade.put("is_open", true); trade.put("is_short", false);
+        long start = Instant.parse("2025-01-11T00:00:00Z").toEpochMilli(), end = start + 86400000;
+        var summary = Map.<String,Object>of("total_trades", 1, "profit_total", .00979, "profit_total_abs", 9.79,
+                "max_drawdown_account", 0, "trades", List.of(trade), "backtest_start_ts", start, "backtest_end_ts", end);
+        Path zip = root.resolve("trade.zip");
+        writeZip(zip, summary);
+        var output = FreqtradeBacktestEngine.readResult(zip, "2025-01-11", "2025-01-12", "2026.8");
+        List<List<Number>> candles = new ArrayList<>();
+        for (long time = start; time < end; time += 3600000) candles.add(List.of(time, 100, 110, 90, 110, 10));
+        var review = HistoricalReview.calculate(output.resultJson(), 1000, .001, start, end, candles);
+        assertEquals(true, review.get("available"));
+        assertEquals(9.79, ((Map<?,?>) review.get("summary")).get("netProfit"));
+        for (String key : List.copyOf(trade.keySet())) {
+            Object original = trade.remove(key);
+            writeZip(zip, summary);
+            assertThrows(IllegalStateException.class,
+                    () -> FreqtradeBacktestEngine.readResult(zip, "2025-01-11", "2025-01-12", "2026.8"), key);
+            trade.put(key, original);
+        }
+        for (String key : List.of("amount", "is_open", "is_short")) {
+            Object original = trade.put(key, trade.get(key).toString());
+            writeZip(zip, summary);
+            assertThrows(IllegalStateException.class,
+                    () -> FreqtradeBacktestEngine.readResult(zip, "2025-01-11", "2025-01-12", "2026.8"), key);
+            trade.put(key, original);
+        }
     }
     @Test void historicalMarketOverridesStrategyTimeframeAndRejectsWrongExport() throws Exception {
         var props=new QuantProperties();var engine=new FreqtradeBacktestEngine(props);
