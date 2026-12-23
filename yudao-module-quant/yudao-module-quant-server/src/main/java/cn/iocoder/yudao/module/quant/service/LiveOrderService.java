@@ -36,7 +36,12 @@ public class LiveOrderService {
     }
 
     public Map<String,Object> refresh(long tenant,long owner,String orderId){var order=owned(tenant,owner,orderId);return refreshOrder(tenant,owner,order);}
-    public Map<String,Object> cancel(long tenant,long owner,String orderId){var order=owned(tenant,owner,orderId);cancelOrder(tenant,owner,order,"MANUAL_CANCEL");return refreshOrder(tenant,owner,orders.get(tenant,owner,orderId));}
+    public Map<String,Object> cancel(long tenant,long owner,String orderId){
+        var order=owned(tenant,owner,orderId);
+        if(!properties.isLiveExecutionEnabled()||!client.configured())throw new IllegalStateException("真实撤单未启用");
+        cancelOrder(tenant,owner,order,"MANUAL_CANCEL");
+        return refresh(tenant,owner,orderId);
+    }
     public List<Map<String,Object>> list(long tenant,long owner,String policyId){if(controls.get(tenant,owner,policyId)==null)throw new IllegalArgumentException("实盘安全策略不存在");return orders.list(tenant,owner,policyId);}
     public void reconcilePolicy(long tenant,long owner,String policyId){controlService.requireAccount(tenant,owner,policyId);for(var order:orders.reconcilable(policyId)){if(((Number)order.get("tenantId")).longValue()==tenant&&((Number)order.get("ownerId")).longValue()==owner)refreshOrder(tenant,owner,order);}}
     public BigDecimal availablePosition(long tenant,long owner,String policy,String session){return LiveAccountBudget.available(orders.inventoryRows(tenant,owner,policy,session));}
@@ -50,9 +55,83 @@ public class LiveOrderService {
     public int accountOpenCount(){return orders.accountActive().size();}
     public int openCount(String policyId){return orders.openCount(policyId);}
     public BigDecimal dailyNotional(String policyId,long since){return orders.dailyNotional(policyId,since);}
-    public String emergencyStop(long tenant,long owner,String policyId,LiveControlStopRequest request){var open=orders.open(policyId);for(var order:open){if(((Number)order.get("tenantId")).longValue()==tenant&&((Number)order.get("ownerId")).longValue()==owner)try{cancelOrder(tenant,owner,order,"EMERGENCY_STOP");}catch(RuntimeException ignored){}}return controlService.emergencyStop(tenant,owner,policyId,request);}
+    public String emergencyStop(long tenant,long owner,String policyId,LiveControlStopRequest request){
+        return stopSession(tenant,owner,policyId,null,request.comment(),null);
+    }
 
-    @Scheduled(fixedDelay=10000) public void cancelExpired(){if(!properties.isLiveExecutionEnabled()||!client.configured())return;for(var row:orders.expired(System.currentTimeMillis()))try{cancelOrder(((Number)row.get("tenantId")).longValue(),((Number)row.get("ownerId")).longValue(),row,"AUTO_TIMEOUT");}catch(RuntimeException ignored){}}
+    private record StopPlan(String status,String sessionId,List<Map<String,Object>> outstanding) {}
+
+    // The account lock also serializes session starts and new order reservations. Only the
+    // orders captured at this transition may be touched after the transaction commits.
+    String stopSession(long tenant,long owner,String policy,String requestedId,String reason,String alertType){
+        return stopSession(tenant,owner,policy,requestedId,reason,alertType,null);
+    }
+    private String stopSession(long tenant,long owner,String policy,String requestedId,String reason,String alertType,
+                               Map<String,Object> expired){
+        var sessions=orders.sessions();
+        StopPlan plan=transactions.execute(tx->{
+            orders.lockAccount();
+            var gate=controls.getForUpdate(tenant,owner,policy);
+            if(gate==null)throw new IllegalArgumentException("实盘安全策略不存在");
+            controlService.requireAccount(tenant,owner,policy);
+            var active=sessions.active(tenant,owner,policy);
+            String current=active==null?null:String.valueOf(active.get("id"));
+            if(expired!=null){
+                // The timeout query may return after an operator has settled this order and
+                // started another session. Never apply the old result to the replacement.
+                var order=orders.lockOrder(tenant,owner,text(expired,"id"));
+                String source=orders.sessionForClient(tenant,owner,policy,text(expired,"clientOrderId"));
+                if(!LiveAccountBudget.active(order)||!Objects.equals(current,requestedId)
+                        ||(source!=null&&current!=null&&!source.equals(current)))
+                    return new StopPlan("STALE_TIMEOUT",null,List.of());
+            }
+            if(requestedId!=null&&!requestedId.equals(current)){
+                var previous=sessions.get(tenant,owner,requestedId);
+                if(previous==null||!policy.equals(previous.get("policyId")))throw new IllegalArgumentException("自动实盘会话不存在");
+                String state=String.valueOf(previous.get("status"));
+                if("RUNNING".equals(state))throw new IllegalStateException("会话状态冲突，请刷新核对");
+                if(current==null&&orders.openCount(policy)>0)state+="_PENDING_ORDERS";
+                return new StopPlan(state,null,List.of());
+            }
+            String target=alertType==null?"STOPPED":"RISK_STOPPED";
+            String comment=reason.length()>500?reason.substring(0,500):reason;
+            if(current!=null){
+                if(!sessions.stop(current,target,comment))throw new IllegalStateException("会话状态已变化，请刷新核对");
+                if(alertType!=null)sessions.alert(current,tenant,owner,alertType,comment);
+            }
+            controlService.emergencyStop(tenant,owner,policy,new LiveControlStopRequest(comment));
+            orders.revokeTokens(policy);
+            return new StopPlan(requestedId==null?"HALTED":target,current,orders.reconcilable(policy));
+        });
+        boolean pending=false;
+        for(var row:plan.outstanding()){
+            if(((Number)row.get("tenantId")).longValue()!=tenant||((Number)row.get("ownerId")).longValue()!=owner
+                    ||!properties.getLiveAccountId().equals(row.get("accountId"))){
+                pending=true;
+                continue;
+            }
+            if(!cancelAndCheck(tenant,owner,row,"EMERGENCY_STOP"))pending=true;
+        }
+        if(!pending)return plan.status();
+        String warning="门禁已关闭，仍有订单未确认终态，请核对交易所挂单和平台账本";
+        controls.audit(policy,tenant,owner,owner,"STOP_ORDERS_PENDING","HALTED","HALTED",warning);
+        if(plan.sessionId()!=null&&!"AUTOMATION_FAILURE".equals(alertType))
+            sessions.alert(plan.sessionId(),tenant,owner,"AUTOMATION_FAILURE",warning);
+        return plan.status()+"_PENDING_ORDERS";
+    }
+
+    @Scheduled(fixedDelay=10000) public void cancelExpired(){
+        if(!properties.isLiveExecutionEnabled()||!client.configured())return;
+        for(var row:orders.expired(System.currentTimeMillis())){
+            long tenant=((Number)row.get("tenantId")).longValue(),owner=((Number)row.get("ownerId")).longValue();
+            String policy=String.valueOf(row.get("policyId"));
+            var active=orders.sessions().active(tenant,owner,policy);
+            String session=active==null?null:text(active,"id");
+            if(!cancelAndCheck(tenant,owner,row,"AUTO_TIMEOUT")){
+                stopSession(tenant,owner,policy,session,"超时撤单结果未确认","AUTOMATION_FAILURE",row);
+            }
+        }
+    }
 
     private void requireOrderReady(long tenant,long owner,String policy,Map<String,Object> decision){
         controlService.requireAccount(tenant,owner,policy);
@@ -65,8 +144,9 @@ public class LiveOrderService {
         }else requireLiveReady(tenant,owner,policy);
     }
     public void checkSessionStart(long tenant,long owner,String policy,String portfolio){
+        orders.lockAccount();
         controlService.requireAccount(tenant,owner,policy);
-        orders.lockAccount();var repo=orders.portfolios();var active=repo.active();
+        var repo=orders.portfolios();var active=repo.active();
         if(portfolio==null){if(!active.isEmpty()||repo.otherPolicySessions(policy))throw new IllegalArgumentException("Use a controlled portfolio for multiple strategies");}
         else {var row=repo.get(tenant,owner,portfolio);if(row==null||!"RUNNING".equals(row.get("status"))||repo.members(portfolio).stream().noneMatch(m->policy.equals(m.get("policyId"))))throw new IllegalArgumentException("Portfolio membership not valid");}
     }
@@ -81,6 +161,10 @@ public class LiveOrderService {
         var member=session==null?null:repo.membership(session);var active=repo.active();
         boolean exit="SELL".equals(decision.get("side"))&&orders.ownedExit(tenant,owner,policy,String.valueOf(decision.get("clientOrderId")));
         if(exit){if(!active.isEmpty())throw new IllegalArgumentException("Stop portfolio before exiting old inventory");return;}
+        if(session!=null){
+            var current=orders.sessions().active(tenant,owner,policy);
+            if(current==null||!session.equals(current.get("id")))throw new IllegalArgumentException("自动实盘会话已结束");
+        }
         if(!active.isEmpty()&&(member==null||!"RUNNING".equals(member.get("status"))))throw new IllegalArgumentException("Order outside running portfolio");
         if(member==null)return;
         if(!"RUNNING".equals(member.get("status")))throw new IllegalArgumentException("Portfolio is stopping or stopped");
@@ -104,7 +188,45 @@ public class LiveOrderService {
         if("SELL".equals(decision.get("side"))&&availableBtc.compareTo(amount)<0)throw new IllegalArgumentException("可用 BTC 不足以卖出");long dayStart=java.time.LocalDate.now(java.time.ZoneOffset.UTC).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli();if(orders.accountDailyNotional(dayStart).add(notional).compareTo(properties.getLiveMaxDailyNotional())>0)throw new IllegalArgumentException("账户共享日订单预约金额将超过上限");}
     private Map<String,Object> owned(long tenant,long owner,String id){var order=orders.get(tenant,owner,id);if(order==null)throw new IllegalArgumentException("真实订单不存在");return order;}
     private Map<String,Object> decisionById(long tenant,long owner,String id){var decision=controls.decisionById(tenant,owner,id);if(decision==null)throw new IllegalArgumentException("订单决策不存在");return decision;}
-    private Map<String,Object> refreshOrder(long tenant,long owner,Map<String,Object> order){controlService.requireAccount(tenant,owner,String.valueOf(order.get("policyId")));String status=String.valueOf(order.get("status"));boolean terminal=List.of("FILLED","CANCELED").contains(status);if(!terminal&&!List.of("LIVE","PARTIALLY_FILLED","CANCEL_REQUESTED","SUBMIT_UNKNOWN","SUBMITTING","UNKNOWN").contains(status))return order;var response=parse(client.getOrder(String.valueOf(order.get("clientOrderId"))));var item=first(response);requireOk(response,item,"查询订单");String mapped=mapState(text(item,"state"));if(terminal)validateTerminalRefresh(order,item,mapped);orders.updateCosts(String.valueOf(order.get("id")),mapped,number(item,"accFillSz"),nullableNumber(item,"avgPx"),text(item,"sCode"),text(item,"sMsg"),nullableNumber(item,"fee"),text(item,"feeCcy"),item.containsKey("rebate") && text(item,"rebate").isBlank() ? BigDecimal.ZERO : nullableNumber(item,"rebate"),text(item,"rebateCcy"));return orders.get(tenant,owner,String.valueOf(order.get("id")));}
+    private Map<String,Object> refreshOrder(long tenant,long owner,Map<String,Object> order){
+        controlService.requireAccount(tenant,owner,String.valueOf(order.get("policyId")));
+        String id=text(order,"id"),status=text(order,"status");
+        if("FAILED".equals(status))return order;
+        var response=parse(client.getOrder(text(order,"clientOrderId")));
+        var item=first(response);
+        requireOk(response,item,"查询订单");
+        if(text(item,"clOrdId").isBlank()||!text(order,"clientOrderId").equals(text(item,"clOrdId"))
+                ||(!text(order,"exchangeOrderId").isBlank()&&!text(item,"ordId").isBlank()
+                &&!text(order,"exchangeOrderId").equals(text(item,"ordId"))))
+            throw new IllegalStateException("交易所订单标识不匹配");
+        String mapped=mapState(text(item,"state"));
+        if("FILLED".equals(status)||"CANCELED".equals(status)){
+            validateTerminalRefresh(order,item,mapped);
+            saveCosts(id,mapped,item);
+        }else{
+            transactions.executeWithoutResult(tx->{
+                var locked=orders.lockOrder(tenant,owner,id);
+                if(!LiveAccountBudget.active(locked))return;
+                String current=text(locked,"status");
+                var filled=nullableNumber(item,"accFillSz");
+                if(filled==null||filled.compareTo(decimal(locked,"filledAmount"))<0
+                        ||filled.compareTo(decimal(locked,"amount"))>0
+                        ||(filled.signum()>0&&number(item,"avgPx").signum()<=0)
+                        ||("FILLED".equals(mapped)&&filled.compareTo(decimal(locked,"amount"))!=0))
+                    throw new IllegalStateException("交易所累计成交量缺失或与账本冲突");
+                // A delayed live/partial response cannot undo a cancel claim or cause a resend.
+                boolean keepClaim=Set.of("CANCEL_REQUESTED","CANCEL_UNKNOWN").contains(current)
+                        &&!Set.of("FILLED","CANCELED").contains(mapped);
+                saveCosts(id,keepClaim?current:mapped,item);
+            });
+        }
+        return orders.get(tenant,owner,id);
+    }
+    private void saveCosts(String id,String mapped,Map<String,Object> item){
+        orders.updateCosts(id,mapped,number(item,"accFillSz"),nullableNumber(item,"avgPx"),text(item,"sCode"),text(item,"sMsg"),
+                nullableNumber(item,"fee"),text(item,"feeCcy"),
+                item.containsKey("rebate")&&text(item,"rebate").isBlank()?BigDecimal.ZERO:nullableNumber(item,"rebate"),text(item,"rebateCcy"));
+    }
     // Historical cost repair queries the exchange only; final execution facts cannot regress.
     private static void validateTerminalRefresh(Map<String,Object> order,Map<String,Object> item,String mapped){
         if(!mapped.equals(order.get("status"))||number(item,"accFillSz").compareTo(decimal(order,"filledAmount"))!=0)
@@ -117,10 +239,45 @@ public class LiveOrderService {
             if(nullableNumber(item,"fee")==null||text(item,"feeCcy").isBlank()||!item.containsKey("rebate"))
                 throw new IllegalStateException("Historical order cost evidence is incomplete");
         }
-        if(!text(item,"clOrdId").isBlank()&&!text(item,"clOrdId").equals(text(order,"clientOrderId")))
-            throw new IllegalStateException("Historical order identity changed");
     }
-    private void cancelOrder(long tenant,long owner,Map<String,Object> order,String reason){controlService.requireAccount(tenant,owner,String.valueOf(order.get("policyId")));String status=String.valueOf(order.get("status"));if(!List.of("SUBMITTING","LIVE","PARTIALLY_FILLED").contains(status))return;var response=parse(client.cancelOrder(String.valueOf(order.get("clientOrderId"))));var item=first(response);requireOk(response,item,"撤销订单");orders.update(String.valueOf(order.get("id")),"CANCEL_REQUESTED",decimal(order,"filledAmount"),nullableDecimal(order,"averagePrice"),text(item,"sCode"),reason);controls.audit(String.valueOf(order.get("policyId")),tenant,owner,owner,reason,status,"CANCEL_REQUESTED",String.valueOf(order.get("clientOrderId")));}
+    private boolean cancelAndCheck(long tenant,long owner,Map<String,Object> order,String reason){
+        String policy=text(order,"policyId"),id=text(order,"id");
+        if(!properties.isLiveExecutionEnabled()||!client.configured())return false;
+        if(Set.of("SUBMIT_UNKNOWN","UNKNOWN").contains(text(order,"status"))){
+            try{
+                order=refresh(tenant,owner,id);
+                if(!LiveAccountBudget.active(order))return true;
+            }catch(RuntimeException failure){
+                controls.audit(policy,tenant,owner,owner,"ORDER_QUERY_FAILED",null,null,id+" / "+reason);
+                return false;
+            }
+        }
+        cancelOrder(tenant,owner,order,reason);
+        try{
+            return !LiveAccountBudget.active(refresh(tenant,owner,id));
+        }catch(RuntimeException failure){
+            controls.audit(policy,tenant,owner,owner,"ORDER_QUERY_FAILED",null,null,id+" / "+reason);
+            return false;
+        }
+    }
+
+    private void cancelOrder(long tenant,long owner,Map<String,Object> order,String reason){
+        String policy=text(order,"policyId"),id=text(order,"id"),status=text(order,"status");
+        controlService.requireAccount(tenant,owner,policy);
+        if(!Set.of("SUBMITTING","LIVE","PARTIALLY_FILLED").contains(status))return;
+        // Commit the claim before the network call, including for timeouts and process restarts.
+        if(!orders.claimCancel(tenant,owner,policy,id,reason))return;
+        try{
+            var response=parse(client.cancelOrder(text(order,"clientOrderId")));
+            var item=first(response);
+            requireOk(response,item,"撤销订单");
+        }catch(RuntimeException failure){
+            orders.cancelUnknown(id);
+            controls.audit(policy,tenant,owner,owner,"CANCEL_UNCONFIRMED",status,"CANCEL_UNKNOWN",id+" / "+reason);
+            return;
+        }
+        controls.audit(policy,tenant,owner,owner,reason,status,"CANCEL_REQUESTED",text(order,"clientOrderId"));
+    }
     @SuppressWarnings("unchecked") private static Map<String,Object> parse(String json){return JsonUtils.parseObject(json,Map.class);}
     @SuppressWarnings("unchecked") private static Map<String,Object> first(Map<String,Object> response){Object data=response.get("data");if(!(data instanceof List<?> list)||list.isEmpty()||!(list.getFirst() instanceof Map<?,?>))throw new IllegalStateException("交易所 响应缺少订单数据");return (Map<String,Object>)list.getFirst();}
     private static void requireOk(Map<String,Object> response,Map<String,Object> item,String action){if(!"0".equals(text(response,"code"))||(!text(item,"sCode").isBlank()&&!"0".equals(text(item,"sCode"))))throw new IllegalStateException("交易所 "+action+"失败: "+text(response,"code")+"/"+text(item,"sCode"));}

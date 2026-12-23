@@ -827,6 +827,12 @@
           ? '显示完整会话账本，不受最近信号窗口限制；收益数据读取失败时不显示旧订单。'
           : '显示所选会话所属风险策略的最近订单，可能包含其他会话及人工测试订单。'
       }}</p>
+      <el-alert
+        v-if="displayedOrders.some((order) => needsCancelCheck(order.status))"
+        title="订单尚未确认终态，仍可能成交。请查询订单并核对交易所挂单，系统不会自动重发撤单。"
+        type="warning"
+        :closable="false"
+      />
       <el-table :data="displayedOrders" max-height="360">
         <el-table-column label="更新时间" width="180"
           ><template #default="s">{{ formatTime(s.row.updatedAt) }}</template></el-table-column
@@ -839,7 +845,21 @@
             }}</el-tag></template
           ></el-table-column
         >
-        <el-table-column prop="status" label="状态" width="130" />
+        <el-table-column prop="status" label="状态" width="195" />
+        <el-table-column label="撤单核对" width="110">
+          <template #default="s">
+            <el-button
+              v-if="needsCancelCheck(s.row.status)"
+              v-hasPermi="['quant:backtest:create']"
+              link
+              type="primary"
+              :loading="repairingOrderId === s.row.id"
+              :disabled="loading || !!repairingOrderId || !costRepairAvailable || !!refreshError"
+              @click="checkCancellation(s.row.id)"
+              >查询订单</el-button
+            >
+          </template>
+        </el-table-column>
         <el-table-column prop="price" label="价格" />
         <el-table-column prop="amount" label="数量" />
         <el-table-column prop="filledAmount" label="已成交" />
@@ -1127,6 +1147,27 @@ async function exitCurrentInventory() {
     await refresh()
   }
 }
+function needsCancelCheck(status: string) {
+  return ['CANCEL_REQUESTED', 'CANCEL_UNKNOWN', 'SUBMIT_UNKNOWN', 'UNKNOWN'].includes(status)
+}
+async function checkCancellation(orderId: string) {
+  if (loading.value || repairingOrderId.value || !costRepairAvailable.value || refreshError.value)
+    return
+  repairingOrderId.value = orderId
+  try {
+    const order = await refreshPerformanceOrder(orderId)
+    if (['CANCELED', 'FILLED', 'FAILED'].includes(order.status)) {
+      ElMessage.success(`查询到订单终态 ${order.status}`)
+    } else {
+      ElMessage.warning('订单仍未确认终态，请核对交易所挂单')
+    }
+  } catch {
+    ElMessage.error('订单查询失败，请核对交易所记录')
+  } finally {
+    repairingOrderId.value = ''
+    await refresh()
+  }
+}
 async function repairOrderCosts(order: PerformanceOrder) {
   if (
     !needsCostRepair(order) ||
@@ -1284,8 +1325,12 @@ async function stopCurrentSession() {
         inputErrorMessage: '停止原因不能为空'
       }
     )
-    await stopLiveAutomation(session.id, value.trim())
-    ElMessage.success('自动实盘会话已停止')
+    const result = await stopLiveAutomation(session.id, value.trim())
+    if (result.endsWith('_PENDING_ORDERS')) {
+      ElMessage.warning('会话已停止，仍有订单待确认，请核对交易所挂单和订单账本')
+    } else {
+      ElMessage.info(`所选会话状态为 ${result}，请以最新门禁和订单账本为准`)
+    }
     await refresh()
   } catch (error) {
     if (error !== 'cancel' && error !== 'close') ElMessage.error('停止失败，请刷新核对会话状态')

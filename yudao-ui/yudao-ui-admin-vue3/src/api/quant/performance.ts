@@ -80,5 +80,5 @@ export interface LivePerformance {
 }
 export const getLivePerformance = (sessionId: string): Promise<LivePerformance> =>
   request.get({ url: '/quant/backtest/live-automation/performance', params: { sessionId } })
-export const refreshPerformanceOrder = (orderId: string) =>
+export const refreshPerformanceOrder = (orderId: string): Promise<{ status: string }> =>
   request.post({ url: '/quant/backtest/live-control/order/refresh', params: { orderId } })

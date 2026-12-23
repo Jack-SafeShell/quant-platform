@@ -103,7 +103,7 @@ public class LiveControlService {
         var report=admissions.get(tenant,owner,(String)policy.get("admissionReportId"));
         if(!"DOUBLE_CONFIRMED".equals(report.get("confirmationState"))||!Objects.equals(report.get("reportHash"),policy.get("admissionReportHash")))throw new IllegalArgumentException("准入报告状态或摘要已变化");
         admissions.requireExchange(tenant,owner,report,properties.getLiveExchange());admissions.requireFixedLiveStrategy(tenant,owner,report);
-        if(!repository.arm(id))throw new IllegalArgumentException("策略状态已变化，请刷新");
+        if(!repository.arm(id))throw new IllegalArgumentException("策略状态已变化或仍有未结订单，请刷新并核对账本");
         repository.audit(id,tenant,owner,owner,"OFFLINE_GATE_ARMED","HALTED","ARMED_OFFLINE",request.comment().trim());
         return "ARMED_OFFLINE";
     }

@@ -13,15 +13,32 @@ public class LiveOrderRepository {
     @org.springframework.beans.factory.annotation.Autowired
     public LiveOrderRepository(JdbcTemplate jdbc,cn.iocoder.yudao.module.quant.framework.QuantProperties properties){this.jdbc=jdbc;this.properties=properties;}
     public LivePortfolioRepository portfolios(){return new LivePortfolioRepository(jdbc,properties);}
+    public LiveAutomationRepository sessions(){return new LiveAutomationRepository(jdbc);}
 
     public void revokeTokens(String policy){jdbc.update("UPDATE quant_live_order_token SET status='REVOKED' WHERE policy_id=? AND status='ISSUED'",policy);}
     public void issueToken(String id,String policy,String decision,long tenant,long owner,String hash,long expires){long now=System.currentTimeMillis();jdbc.update("INSERT INTO quant_live_order_token(id,policy_id,decision_id,tenant_id,owner_id,token_hash,status,expires_at,created_at) VALUES(?,?,?,?,?,?,'ISSUED',?,?)",id,policy,decision,tenant,owner,hash,expires,now);}
     public Map<String,Object> token(long tenant,long owner,String policy,String hash){return one("SELECT id,decision_id AS decisionId,status,expires_at AS expiresAt FROM quant_live_order_token WHERE tenant_id=? AND owner_id=? AND policy_id=? AND token_hash=?",tenant,owner,policy,hash);}
     public boolean consume(String id,long now){return jdbc.update("UPDATE quant_live_order_token SET status='CONSUMED',consumed_at=? WHERE id=? AND status='ISSUED' AND expires_at>=?",now,id,now)==1;}
     public void createSubmitting(String id,String policy,String decision,long tenant,long owner,String client,String instrument,String side,String type,BigDecimal price,BigDecimal amount,BigDecimal notional,long deadline){jdbc.update("INSERT INTO quant_live_exchange_order(id,account_id,policy_id,decision_id,tenant_id,owner_id,client_order_id,instrument_id,side,order_type,price,amount,notional,status,updated_at,reserved_at,cancel_deadline_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?, 'SUBMITTING',?,?,?)",id,properties.getLiveAccountId(),policy,decision,tenant,owner,client,instrument,side,type,price,amount,notional,System.currentTimeMillis(),System.currentTimeMillis(),deadline);}
-    public void accepted(String id,String exchangeId,String code,String message){long now=System.currentTimeMillis();jdbc.update("UPDATE quant_live_exchange_order SET exchange_order_id=?,status='LIVE',raw_code=?,raw_message=?,submitted_at=?,updated_at=? WHERE id=?",exchangeId,code,message,now,now,id);jdbc.update("UPDATE quant_live_order_decision SET executed=1 WHERE id=(SELECT decision_id FROM quant_live_exchange_order WHERE id=?)",id);}
+    public void accepted(String id,String exchangeId,String code,String message){long now=System.currentTimeMillis();jdbc.update("UPDATE quant_live_exchange_order SET exchange_order_id=?,status=CASE WHEN status='SUBMITTING' THEN 'LIVE' ELSE status END,raw_code=?,raw_message=?,submitted_at=?,updated_at=? WHERE id=?",exchangeId,code,message,now,now,id);jdbc.update("UPDATE quant_live_order_decision SET executed=1 WHERE id=(SELECT decision_id FROM quant_live_exchange_order WHERE id=?)",id);}
     public void failed(String id,String code,String message){jdbc.update("UPDATE quant_live_exchange_order SET status='FAILED',raw_code=?,raw_message=?,updated_at=? WHERE id=?",code,message,System.currentTimeMillis(),id);}
-    public void uncertain(String id,String message){jdbc.update("UPDATE quant_live_exchange_order SET status='SUBMIT_UNKNOWN',raw_code='CLIENT_ERROR',raw_message=?,updated_at=? WHERE id=?",message,System.currentTimeMillis(),id);}
+    public void uncertain(String id,String message){jdbc.update("UPDATE quant_live_exchange_order SET status='SUBMIT_UNKNOWN',raw_code='CLIENT_ERROR',raw_message=?,updated_at=? WHERE id=? AND status='SUBMITTING'",message,System.currentTimeMillis(),id);}
+    public boolean claimCancel(long tenant,long owner,String policy,String id,String reason) {
+        return jdbc.update("""
+                UPDATE quant_live_exchange_order SET status='CANCEL_REQUESTED',raw_message=?,updated_at=?
+                WHERE id=? AND tenant_id=? AND owner_id=? AND policy_id=? AND account_id=?
+                  AND status IN ('SUBMITTING','LIVE','PARTIALLY_FILLED')
+                """,reason,System.currentTimeMillis(),id,tenant,owner,policy,properties.getLiveAccountId())==1;
+    }
+    public void cancelUnknown(String id) {
+        jdbc.update("UPDATE quant_live_exchange_order SET status='CANCEL_UNKNOWN',raw_message='撤单结果未确认',updated_at=? WHERE id=? AND status='CANCEL_REQUESTED'",System.currentTimeMillis(),id);
+    }
+    public Map<String,Object> lockOrder(long tenant,long owner,String id) {
+        return jdbc.queryForMap("""
+                SELECT status,amount,filled_amount AS filledAmount FROM quant_live_exchange_order
+                WHERE id=? AND tenant_id=? AND owner_id=? AND account_id=? FOR UPDATE
+                """,id,tenant,owner,properties.getLiveAccountId());
+    }
     public void update(String id,String status,BigDecimal filled,BigDecimal average,String code,String message){jdbc.update("UPDATE quant_live_exchange_order SET status=?,filled_amount=?,average_price=?,raw_code=?,raw_message=?,updated_at=? WHERE id=?",status,filled,average,code,message,System.currentTimeMillis(),id);}
     public void updateCosts(String id,String status,BigDecimal filled,BigDecimal average,String code,String message,BigDecimal fee,String feeCurrency,BigDecimal rebate,String rebateCurrency){
         jdbc.update("UPDATE quant_live_exchange_order SET status=?,filled_amount=?,average_price=?,raw_code=?,raw_message=?,fee_amount=?,fee_currency=?,rebate_amount=?,rebate_currency=?,updated_at=? WHERE id=?",status,filled,average,code,message,fee,feeCurrency,rebate,rebateCurrency,System.currentTimeMillis(),id);

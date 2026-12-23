@@ -2009,10 +2009,14 @@ async function stopControl() {
     ElMessage.warning('请填写停机原因')
     return
   }
-  await emergencyStopLiveControl(selectedLiveControl.value.id, liveControlStopComment.value.trim())
+  const result = await emergencyStopLiveControl(
+    selectedLiveControl.value.id,
+    liveControlStopComment.value.trim()
+  )
+  if (result === 'HALTED') ElMessage.success('门禁已关闭，平台未结订单已核对')
+  else ElMessage.warning('门禁已关闭，仍有订单待确认，请在工作台核对交易所挂单和订单账本')
   await showLiveControl(selectedLiveControl.value.id)
   await refresh()
-  ElMessage.success('紧急停机已生效')
 }
 async function runLiveOrderCheck() {
   if (!selectedLiveControl.value) return
@@ -2069,10 +2073,14 @@ async function stopAutomation(id: string) {
     inputPattern: /\S+/,
     inputErrorMessage: '停止原因不能为空'
   })
-  await stopLiveAutomation(id, value.trim())
+  const result = await stopLiveAutomation(id, value.trim())
+  if (result.endsWith('_PENDING_ORDERS')) {
+    ElMessage.warning('会话已停止，仍有订单待确认，请在工作台核对交易所挂单和订单账本')
+  } else {
+    ElMessage.info(`所选会话状态为 ${result}，请以最新门禁和订单账本为准`)
+  }
   if (selectedLiveControl.value) await showLiveControl(selectedLiveControl.value.id)
   selectedLiveAutomation.value = await getLiveAutomation(id)
-  ElMessage.success('自动实盘会话已停止，门禁已转为 HALTED')
 }
 async function downloadResearch() {
   if (!optimizationResult.value) return

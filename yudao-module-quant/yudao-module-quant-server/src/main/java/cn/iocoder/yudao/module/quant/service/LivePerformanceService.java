@@ -59,7 +59,7 @@ public class LivePerformanceService {
             for(String key:List.of("id","instrumentId","price","amount","notional","submittedAt","exchangeOrderId","clientOrderId","side","status","filledAmount","averagePrice","feeAmount","feeCurrency","rebateAmount","rebateCurrency","updatedAt")) detail.put(key,row.get(key));
             details.add(detail);
             detail.put("costEvidenceComplete",true);
-            if(Set.of("SUBMITTING","SUBMIT_UNKNOWN","LIVE","PARTIALLY_FILLED","CANCEL_REQUESTED").contains(String.valueOf(row.get("status")))) open++;
+            if(LiveAccountBudget.active(row)) open++;
             BigDecimal amount=decimal(row,"filledAmount"); if(amount.signum()==0) continue;
             fills++; BigDecimal price=(BigDecimal)row.get("averagePrice"); String side=String.valueOf(row.get("side"));
             if(amount.signum()<0||price==null||price.signum()<=0||!Set.of("BUY","SELL").contains(side)){detail.put("costEvidenceComplete",false);complete=false;warnings.add("Invalid fill amount, price or side");continue;}

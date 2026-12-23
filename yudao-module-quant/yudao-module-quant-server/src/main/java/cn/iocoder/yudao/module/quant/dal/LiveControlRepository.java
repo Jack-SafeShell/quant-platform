@@ -34,7 +34,14 @@ public class LiveControlRepository {
     public Map<String,Object> getForUpdate(long tenant,long owner,String id) { return one("SELECT id,account_id AS accountId,admission_report_id AS admissionReportId,admission_report_hash AS admissionReportHash,policy_version AS policyVersion,exchange_name AS exchangeName,pair_symbol AS pairSymbol,trading_mode AS tradingMode,max_order_notional AS maxOrderNotional,max_daily_notional AS maxDailyNotional,max_total_exposure AS maxTotalExposure,max_open_orders AS maxOpenOrders,status,created_at AS createdAt,updated_at AS updatedAt FROM quant_live_control_policy WHERE tenant_id=? AND owner_id=? AND id=? FOR UPDATE",tenant,owner,id); }
     public Map<String,Object> byReport(long tenant,long owner,String reportId) { return one("SELECT id,account_id AS accountId FROM quant_live_control_policy WHERE tenant_id=? AND owner_id=? AND admission_report_id=?",tenant,owner,reportId); }
     public List<Map<String,Object>> list(long tenant,long owner) { return jdbc.queryForList("SELECT id,account_id AS accountId,admission_report_id AS admissionReportId,admission_report_hash AS admissionReportHash,policy_version AS policyVersion,exchange_name AS exchangeName,pair_symbol AS pairSymbol,trading_mode AS tradingMode,max_order_notional AS maxOrderNotional,max_daily_notional AS maxDailyNotional,max_total_exposure AS maxTotalExposure,max_open_orders AS maxOpenOrders,status,created_at AS createdAt,updated_at AS updatedAt FROM quant_live_control_policy WHERE tenant_id=? AND owner_id=? ORDER BY created_at DESC",tenant,owner); }
-    public boolean arm(String id) { return jdbc.update("UPDATE quant_live_control_policy SET status='ARMED_OFFLINE',updated_at=? WHERE id=? AND status='HALTED'",System.currentTimeMillis(),id)==1; }
+    public boolean arm(String id) {
+        return jdbc.update("""
+                UPDATE quant_live_control_policy SET status='ARMED_OFFLINE',updated_at=?
+                WHERE id=? AND status='HALTED' AND NOT EXISTS (
+                    SELECT 1 FROM quant_live_exchange_order
+                    WHERE policy_id=? AND status NOT IN ('FAILED','FILLED','CANCELED'))
+                """,System.currentTimeMillis(),id,id)==1;
+    }
     public boolean halt(String id) { return jdbc.update("UPDATE quant_live_control_policy SET status='HALTED',updated_at=? WHERE id=? AND status<>'HALTED'",System.currentTimeMillis(),id)==1; }
     public List<Map<String,Object>> armed(){return jdbc.queryForList("SELECT id FROM quant_live_control_policy WHERE status='ARMED_OFFLINE'");}
 
