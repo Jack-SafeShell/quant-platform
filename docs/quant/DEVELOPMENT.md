@@ -85,4 +85,4 @@ Action 配置参考 [setup-java](https://github.com/actions/setup-java)、[setup
 
 2026-11-15 已将锁文件中的 159 个旧镜像 tarball 地址迁移到官方 npm registry，所有依赖版本、依赖图及完整性摘要保持原样。迁移通过 pnpm 官方锁文件写入库生成，没有修改校验策略或在项目留下临时 pnpmfile 钩子。新工作区继续执行 `pnpm install --frozen-lockfile`；Windows 空依赖仓库安装、声明生成、类型检查与构建已经验证，Linux 与远端 CI 必须分别执行后记录，不能用 Windows 结果替代。
 
-2026-12-23 在本机隔离 Linux 容器中复验通过，包含空缓存冻结安装、声明生成、类型检查、全量 lint、前端构建及后端测试与打包。锁文件的 1,141 项供应链校验全部通过。快照排除了环境文件和无关应用配置，后端临时处理了首次依赖下载的 TLS 握手失败。具体范围见 [HANDOFF](HANDOFF.md#待提交改动与-linux-ci-复验2026-12-23)。实际 GitHub Actions 尚待提交推送后核对。
+2026-12-23 在本机隔离 Linux 容器中复验通过，包含空缓存冻结安装、声明生成、类型检查、全量 lint、前端构建及后端测试与打包。锁文件的 1,141 项供应链校验全部通过。快照排除了环境文件和无关应用配置，后端临时处理了首次依赖下载的 TLS 握手失败。具体范围见 [HANDOFF](HANDOFF.md#待提交改动与-linux-ci-复验2026-12-23)。同日推送后，[GitHub Actions](https://github.com/Jack-SafeShell/quant-platform/actions/runs/51366419966) 对 `83eeae295` 的前后端任务均通过。
