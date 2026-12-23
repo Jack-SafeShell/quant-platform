@@ -1,6 +1,6 @@
 package cn.iocoder.yudao.module.quant.dal;
 
-import cn.iocoder.yudao.module.quant.service.PaperTelemetryReader.SourceOrder;
+import cn.iocoder.yudao.module.quant.model.PaperOrder;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
 import java.util.*;
@@ -10,7 +10,7 @@ public class PaperOrderRepository {
     private final JdbcTemplate jdbc;
     public PaperOrderRepository(JdbcTemplate jdbc){this.jdbc=jdbc;}
 
-    public void upsert(String execution,long tenant,long owner,String key,SourceOrder source,long now){
+    public void upsert(String execution,long tenant,long owner,String key,PaperOrder source,long now){
         var rows=jdbc.queryForList("SELECT id,order_status FROM quant_paper_order WHERE execution_id=? AND source_order_id=?",execution,source.sourceOrderId());
         if(rows.isEmpty()){
             String id=UUID.randomUUID().toString();

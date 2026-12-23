@@ -29,7 +29,7 @@ class PaperOrderReconciliationSmokeTest {
         assertTrue(url.startsWith("jdbc:mysql://"));
         var ds=new DriverManagerDataSource(url,System.getenv("QUANT_TEST_DB_USER"),System.getenv("QUANT_TEST_DB_PASSWORD"));
         var jdbc=new JdbcTemplate(ds);var executionRepo=new PaperExecutionRepository(jdbc);var orderRepo=new PaperOrderRepository(jdbc);
-        var reconciliation=new PaperOrderReconciliationService(executionRepo,orderRepo);
+        var reconciliation=new PaperOrderReconciliationService(executionRepo,orderRepo,new cn.iocoder.yudao.module.quant.engine.FreqtradePaperTelemetryReader());
         String execution=UUID.randomUUID().toString(),container="quant-platform-paper-"+execution;long now=System.currentTimeMillis();
         Path work=Path.of(System.getenv("QUANT_WORKSPACE")).resolve("paper-rehearsal").resolve(execution).toAbsolutePath();Files.createDirectories(work);
         int created=jdbc.update("INSERT INTO quant_paper_execution(id,tenant_id,owner_id,session_id,readiness_snapshot_id,readiness_hash,status,container_name,created_at,updated_at) SELECT ?,tenant_id,owner_id,session_id,readiness_snapshot_id,readiness_hash,'RUNNING',?,?,? FROM quant_paper_execution WHERE status IN ('STOPPED','FAILED') ORDER BY created_at DESC LIMIT 1",execution,container,now,now);

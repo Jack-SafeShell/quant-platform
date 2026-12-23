@@ -3,6 +3,7 @@ package cn.iocoder.yudao.module.quant.service;
 import cn.iocoder.yudao.framework.common.util.json.JsonUtils;
 import cn.iocoder.yudao.module.quant.dal.PaperExecutionRepository;
 import cn.iocoder.yudao.module.quant.engine.DatasetRegistry;
+import cn.iocoder.yudao.module.quant.engine.PaperTelemetrySource;
 import cn.iocoder.yudao.module.quant.framework.QuantProperties;
 import org.springframework.stereotype.Service;
 
@@ -18,10 +19,12 @@ public class PaperExecutionObservationService {
     private static final int MAX_LOG_BYTES = 65_536;
     private final PaperExecutionRepository repo;
     private final QuantProperties properties;
+    private final PaperTelemetrySource telemetry;
 
-    public PaperExecutionObservationService(PaperExecutionRepository repo, QuantProperties properties) {
+    public PaperExecutionObservationService(PaperExecutionRepository repo, QuantProperties properties, PaperTelemetrySource telemetry) {
         this.repo = repo;
         this.properties = properties;
+        this.telemetry = telemetry;
     }
 
     public Map<String, Object> observe(long tenant, long owner, String executionId, int requestedLines) throws Exception {
@@ -86,7 +89,7 @@ public class PaperExecutionObservationService {
         result.put("logTail", logTail);
         result.put("logTruncated", logExists && Files.size(log) > MAX_LOG_BYTES);
         result.put("runtime", runtime(recentLog, String.valueOf(task.get("status"))));
-        result.put("portfolio", PaperTelemetryReader.read(expectedWork, initialBalance));
+        result.put("portfolio", telemetry.read(expectedWork, initialBalance));
         result.put("observedAt", System.currentTimeMillis());
         return result;
     }

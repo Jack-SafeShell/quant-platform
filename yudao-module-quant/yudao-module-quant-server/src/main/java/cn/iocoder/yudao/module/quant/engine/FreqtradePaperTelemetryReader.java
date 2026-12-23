@@ -1,4 +1,7 @@
-package cn.iocoder.yudao.module.quant.service;
+package cn.iocoder.yudao.module.quant.engine;
+
+import cn.iocoder.yudao.module.quant.model.PaperOrder;
+import org.springframework.stereotype.Component;
 
 import org.sqlite.SQLiteConfig;
 
@@ -11,10 +14,11 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 
-public final class PaperTelemetryReader {
-    private PaperTelemetryReader() {}
+@Component
+public final class FreqtradePaperTelemetryReader implements PaperTelemetrySource {
 
-    static Map<String, Object> read(Path work, double initialBalance) {
+    @Override
+    public Map<String, Object> read(Path work, double initialBalance) {
         Map<String, Object> result = empty(initialBalance);
         Path database = work.resolve("tradesv3.dryrun.sqlite").normalize();
         if (!database.startsWith(work) || !Files.isRegularFile(database, LinkOption.NOFOLLOW_LINKS)
@@ -58,7 +62,8 @@ public final class PaperTelemetryReader {
         return result;
     }
 
-    public static OrderRead readOrders(Path work) {
+    @Override
+    public OrderRead readOrders(Path work) {
         Path database = work.resolve("tradesv3.dryrun.sqlite").normalize();
         if (!database.startsWith(work) || !Files.isRegularFile(database, LinkOption.NOFOLLOW_LINKS)
                 || Files.isSymbolicLink(database)) return new OrderRead(false, List.of(), "模拟盘数据库不存在");
@@ -66,15 +71,17 @@ public final class PaperTelemetryReader {
             SQLiteConfig config = new SQLiteConfig(); config.setReadOnly(true); config.setBusyTimeout(2_000);
             try (Connection connection = config.createConnection("jdbc:sqlite:" + database.toAbsolutePath());
                  Statement statement = connection.createStatement(); ResultSet rows = statement.executeQuery("SELECT * FROM orders")) {
-                var columns = columns(rows.getMetaData()); List<SourceOrder> orders = new ArrayList<>();
+                var columns = columns(rows.getMetaData()); List<PaperOrder> orders = new ArrayList<>();
                 while (rows.next()) {
                     String internalId = value(rows, columns, "id");
                     String sourceId = first(value(rows, columns, "order_id"), internalId);
-                    if (sourceId == null || sourceId.isBlank()) continue;
+                    if (sourceId == null || sourceId.isBlank()) {
+                        throw new InvalidOrderException("模拟订单缺少标识");
+                    }
                     boolean open = bool(rows, columns, "ft_is_open");
                     BigDecimal filled = decimal(rows, columns, "filled");
                     String filledAt = value(rows, columns, "order_filled_date");
-                    orders.add(new SourceOrder(sourceId, value(rows, columns, "ft_trade_id"),
+                    orders.add(new PaperOrder(sourceId, value(rows, columns, "ft_trade_id"),
                             first(value(rows, columns, "ft_pair"), value(rows, columns, "pair"), "UNKNOWN"),
                             first(value(rows, columns, "ft_order_side"), value(rows, columns, "side"), "UNKNOWN"),
                             first(value(rows, columns, "order_type"), "UNKNOWN"),
@@ -85,18 +92,38 @@ public final class PaperTelemetryReader {
                 }
                 return new OrderRead(true, List.copyOf(orders), null);
             }
-        } catch (Exception e) { return new OrderRead(false, List.of(), "模拟订单事实暂时不可读"); }
+        } catch (InvalidOrderException e) {
+            return new OrderRead(false, List.of(), e.getMessage());
+        } catch (SQLException e) {
+            return new OrderRead(false, List.of(), "模拟订单事实暂时不可读");
+        }
     }
-
-    public record SourceOrder(String sourceOrderId,String tradeId,String pair,String side,String orderType,String status,
-                       BigDecimal price,BigDecimal amount,BigDecimal filled,BigDecimal cost,
-                       String sourceCreatedAt,String sourceUpdatedAt) {}
-    public record OrderRead(boolean available,List<SourceOrder> orders,String error) {}
 
     private static Map<String,Integer> columns(ResultSetMetaData metadata)throws SQLException{Map<String,Integer> result=new LinkedHashMap<>();for(int i=1;i<=metadata.getColumnCount();i++)result.put(metadata.getColumnLabel(i).toLowerCase(),i);return result;}
     private static String value(ResultSet rows,Map<String,Integer> columns,String name)throws SQLException{Integer i=columns.get(name);return i==null?null:rows.getString(i);}
     private static boolean bool(ResultSet rows,Map<String,Integer> columns,String name)throws SQLException{Integer i=columns.get(name);return i!=null&&rows.getBoolean(i)&&!rows.wasNull();}
-    private static BigDecimal decimal(ResultSet rows,Map<String,Integer> columns,String name)throws SQLException{String value=value(rows,columns,name);try{return value==null?BigDecimal.ZERO:new BigDecimal(value);}catch(NumberFormatException ignored){return BigDecimal.ZERO;}}
+    private static BigDecimal decimal(ResultSet rows, Map<String, Integer> columns, String name) throws SQLException {
+        if (!columns.containsKey(name)) {
+            throw new InvalidOrderException("模拟订单缺少数值字段：" + name);
+        }
+        String raw = value(rows, columns, name);
+        // Freqtrade may leave these values unset until an order is filled.
+        if (raw == null && Set.of("price", "filled", "cost").contains(name)) return BigDecimal.ZERO;
+        if (raw == null) throw new InvalidOrderException("模拟订单数值缺失：" + name);
+        try {
+            BigDecimal result = new BigDecimal(raw);
+            if (result.signum() < 0) throw new NumberFormatException();
+            return result;
+        } catch (NumberFormatException e) {
+            // Do not include untrusted source values in persisted error evidence.
+            throw new InvalidOrderException("模拟订单数值无效：" + name);
+        }
+    }
+
+    private static final class InvalidOrderException extends SQLException {
+        private InvalidOrderException(String message) { super(message); }
+    }
+
     private static String first(String... values){for(String value:values)if(value!=null&&!value.isBlank())return value;return null;}
     private static String status(String raw,boolean open,BigDecimal filled,String filledAt){if(raw!=null){String value=raw.trim().toUpperCase();if(Set.of("FILLED","CLOSED").contains(value))return "FILLED";if(Set.of("CANCELED","CANCELLED","REJECTED","EXPIRED").contains(value))return "CANCELED";if(Set.of("OPEN","NEW","PENDING").contains(value))return "OPEN";}if(open)return "OPEN";if(filled.signum()>0||filledAt!=null)return "FILLED";return "UNKNOWN";}
 
