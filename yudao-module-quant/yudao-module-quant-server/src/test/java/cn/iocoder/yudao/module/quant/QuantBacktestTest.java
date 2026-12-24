@@ -313,6 +313,41 @@ class QuantBacktestTest {
             }
         }
     }
+    @Test void assessmentLinksOnlyTheIncompleteValidationLedgerToItsOwner() throws Exception {
+        var experiments = experiments();
+        var versions = List.of(versionId, secondVersion());
+        String first = experiments.create(1, 10, experimentRequest("first", versions, "test"));
+        String second = experiments.create(1, 10, new cn.iocoder.yudao.module.quant.api.backtest.StrategyExperimentRequest(
+                "second", versions, parameterSetId, "test", "2025-01-18", "2025-01-25", "2025-02-01"));
+        var costs = (List<?>) experiments.costs(1, 10, second, 10, 5).get("rows");
+        var affected = (Map<?, ?>) costs.getFirst();
+        String validationTask = (String) affected.get("taskId");
+        for (String id : jdbc.queryForList("SELECT id FROM quant_backtest_task", String.class)) {
+            assertTrue(repository.claim(id));
+            String result = id.equals(validationTask)
+                    ? "{\"totalTrades\":1,\"returnRatio\":0.02,\"maxDrawdownRatio\":0.01}"
+                    : "{\"totalTrades\":0,\"returnRatio\":0,\"maxDrawdownRatio\":0,\"netProfit\":0,\"trades\":[]}";
+            repository.complete(id, new BacktestEngine.Output("test", result, "hash-" + id));
+        }
+        var candidates = new CandidateAssessmentService(experiments);
+        var request = new cn.iocoder.yudao.module.quant.api.backtest.CandidateAssessmentRequest(
+                List.of(second, first), 10, 5, 20, 10);
+        assertThrows(IllegalArgumentException.class, () -> candidates.assess(1, 10, request));
+        assertThrows(IllegalArgumentException.class, () -> candidates.assess(1, 11, request, true));
+        assertThrows(IllegalArgumentException.class, () -> candidates.assess(2, 10, request, true));
+        var response = JsonUtils.getObjectMapper().valueToTree(candidates.assess(1, 10, request, true));
+        assertFalse(response.has("rows"));
+        assertFalse(response.has("evidenceHash"));
+        assertEquals(1, response.path("issues").size());
+        var issue = response.path("issues").get(0);
+        assertEquals(second, issue.path("experimentId").asText());
+        assertEquals("2025-01-25", issue.path("validationStart").asText());
+        assertEquals("2025-02-01", issue.path("validationEnd").asText());
+        assertEquals(validationTask, issue.path("taskId").asText());
+        assertEquals(service.get(1, 10, validationTask).get("strategyVersionId"), issue.path("strategyVersionId").asText());
+        assertEquals("基础和压力成本缺少可用成交证据", issue.path("reasons").get(0).asText());
+        assertEquals(8, jdbc.queryForObject("SELECT COUNT(*) FROM quant_backtest_task", Integer.class));
+    }
     @Test void experimentsRollbackInvalidDataAndRejectForeignVersionsAndCapacity() throws Exception {
         var experiments = experiments(); String second = secondVersion();
         assertThrows(IllegalArgumentException.class, () -> experiments.create(1, 10, experimentRequest("missing", List.of(versionId, second), "missing")));

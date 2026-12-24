@@ -27,6 +27,8 @@ jobs:
           -Dsurefire.failIfNoSpecifiedTests=false test
       - name: Package monolith
         run: mvn -B -pl yudao-server -am -DskipTests package
+      - name: Verify embedded module classpaths
+        run: python3 script/quant/verify_monolith.py
 
   frontend:
     runs-on: ubuntu-latest
@@ -47,5 +49,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm run types:generate
       - run: pnpm run ts:check
+      - run: node --experimental-strip-types --test test/assessmentWindows.test.mjs
       - run: pnpm run lint
       - run: pnpm run build:local

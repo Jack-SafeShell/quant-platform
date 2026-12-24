@@ -13,7 +13,14 @@ java -version
 mvn -version
 mvn -pl yudao-server -am '-Dtest=cn/iocoder/yudao/module/quant/**/*Test,QuantMonolithConfigurationTest' '-Dsurefire.failIfNoSpecifiedTests=false' test
 mvn -pl yudao-server -am -DskipTests package
+python script/quant/verify_monolith.py
 ```
+
+从仓库根目录打包即可生成 `yudao-server/target/yudao-server.jar`。校验脚本只读检查单体入口和内嵌的 infra、system、quant 模块类路径，不连接数据库或启动服务。启动前按 [SECURITY](SECURITY.md) 核对环境和执行开关。单体仍使用 `java -jar yudao-server/target/yudao-server.jar`。
+
+infra 和 system 模块的主产物是单体使用的普通 JAR，额外生成的 `*-exec.jar` 供各自 Dockerfile 和独立启动使用。单体及这两个模块在 package 时强制重新创建 JAR，防止增量打包沿用旧的可执行包。无需先向本地 Maven 仓库安装模块。
+
+本机使用 Java 25 编译和运行。仓库内单体、infra 和 system 的 Dockerfile 仍以 Java 21 为基础镜像，无法直接运行本次 Java 25 字节码。容器部署前需另行对齐运行时版本并验证镜像。
 
 2026-09-27 基线实测 Java/Maven 均使用 Corretto 25.0.4，Maven 3.9.9。上述构建 BUILD SUCCESS（约 68 秒）；跳过测试执行，不能据此声称测试或应用启动通过。产物 `yudao-server/target/yudao-server.jar`。存在 Jansi/Unsafe、注解处理和 MapStruct 等警告，未修改框架代码。
 
@@ -28,6 +35,7 @@ Set-Location 'D:\0000\quant-platform\yudao-ui\yudao-ui-admin-vue3'
 pnpm install --frozen-lockfile
 pnpm run types:generate
 pnpm run ts:check
+node --experimental-strip-types --test test/assessmentWindows.test.mjs
 pnpm run lint
 pnpm run build:local
 # 需要开发服务时：
@@ -77,7 +85,7 @@ ROLLBACK;
 
 ## 持续集成
 
-`.github/workflows/maven.yml` 对 `main` 推送及目标为 `main` 的 PR 执行检查。后端使用 Corretto 25，运行量化单元测试与单体配置测试，再独立打包；真实 MySQL、Docker 和固定镜像烟测保留环境变量门禁，CI 不设置这些开关。前端使用 Node 22.23.2 / pnpm 12.6.0，冻结安装后生成声明，再执行类型、全量 lint（ESLint、Stylelint、Prettier）和本地模式构建。CI 不部署、不启动交易服务。
+`.github/workflows/maven.yml` 对 `main` 推送及目标为 `main` 的 PR 执行检查。后端使用 Corretto 25，运行量化单元测试与单体配置测试，再打包并检查单体内嵌模块的类路径。真实 MySQL、Docker 和固定镜像烟测保留环境变量门禁，CI 不设置这些开关。前端使用 Node 22.23.2 / pnpm 12.6.0，冻结安装后生成声明，再执行类型检查、候选评估明细测试、全量 lint（ESLint、Stylelint、Prettier）和本地模式构建。CI 不部署、不启动交易服务。
 
 Action 配置参考 [setup-java](https://github.com/actions/setup-java)、[setup-node](https://github.com/actions/setup-node) 与 [pnpm/action-setup](https://github.com/pnpm/action-setup) 官方说明。远端 CI 结果须以实际工作流运行为准，本地检查不能替代远端证据。
 

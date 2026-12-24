@@ -1,6 +1,12 @@
 import request from '@/config/axios'
 import type { StrategyConfiguration } from './backtest'
 
+export interface AssessmentWindow {
+  experimentId: string
+  validationStart: string
+  validationEnd: string
+}
+
 export interface CandidateAssessment {
   ruleVersion: string
   evidenceHash: string
@@ -14,7 +20,7 @@ export interface CandidateAssessment {
   validationDays: number
   autoApplied: false
   activationAllowed: false
-  windows: Array<{ experimentId: string; validationStart: string; validationEnd: string }>
+  windows: AssessmentWindow[]
   rows: Array<{
     strategyVersionId: string
     configuration?: StrategyConfiguration
@@ -28,17 +34,36 @@ export interface CandidateAssessment {
     minWindowTrades: number
     totalTrades: number
     tradesPer30Days: number
+    windows: Array<{
+      experimentId: string
+      baseReturn: number
+      stressReturn: number
+      baseDrawdown: number
+      trades: number
+      artifactHash: string
+    }>
   }>
   limitations: string[]
 }
+export interface CandidateAssessmentIssue extends AssessmentWindow {
+  strategyVersionId: string
+  configuration?: StrategyConfiguration | null
+  taskId?: string | null
+  reasons: string[]
+}
+
 export const assessCandidates = (data: {
   experimentIds: string[]
   feeBps: number
   slippageBps: number
   stressFeeBps: number
   stressSlippageBps: number
-}): Promise<CandidateAssessment> =>
-  request.post({ url: '/quant/backtest/strategy-experiment/assessment', data })
+}): Promise<CandidateAssessment | { issues: CandidateAssessmentIssue[] }> =>
+  request.post({
+    url: '/quant/backtest/strategy-experiment/assessment',
+    params: { includeIssues: true },
+    data
+  })
 
 export interface StrategyExperimentRequest {
   requestKey: string

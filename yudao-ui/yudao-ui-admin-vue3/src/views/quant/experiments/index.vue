@@ -132,7 +132,7 @@
       multiple
       :multiple-limit="4"
       class="w-100%"
-      @change="assessment = undefined"
+      @change="clearAssessment"
     >
       <el-option
         v-for="e in experiments"
@@ -151,8 +151,13 @@
       @click="loadAssessment"
       >评估候选</el-button
     >
-    <el-button class="mt-3" :disabled="!assessment" @click="exportAssessment"
-      >导出评估证据</el-button
+    <JsonExport
+      class="mt-3"
+      :data="assessment?.source"
+      :filename="
+        assessment && `candidate-assessment-${assessment.source.evidenceHash.slice(0, 12)}.json`
+      "
+      >导出评估证据</JsonExport
     >
     <el-alert
       v-if="assessmentError"
@@ -161,14 +166,103 @@
       :closable="false"
       class="mt-3"
     />
-    <template v-if="assessment">
-      <p
-        >共{{ assessment.validationDays }}个验证日 · 证据{{
-          assessment.evidenceHash.slice(0, 12)
-        }}
-        · 仅研究建议，不更改参数或启动交易</p
-      >
-      <el-table :data="assessment.rows">
+    <template v-if="assessmentIssues.length">
+      <el-alert
+        type="warning"
+        :closable="false"
+        class="mt-3"
+        :title="`本次未生成排名，请核对以下 ${assessmentIssues.length} 项记录。`"
+        description="验证区间按 UTC 计算，不含结束日。核对后请重新点击“评估候选”。"
+      />
+      <el-table :data="assessmentIssues">
+        <el-table-column label="验证时段 / 实验" min-width="220">
+          <template #default="{ row }">
+            <div>{{ row.validationStart }} ～ {{ row.validationEnd }}</div>
+            <el-button
+              link
+              type="primary"
+              :disabled="loading"
+              @click="openAssessmentExperiment(row, row.strategyVersionId)"
+            >
+              查看实验 {{ row.experimentId.slice(0, 8) }}
+            </el-button>
+          </template>
+        </el-table-column>
+        <el-table-column label="方案" min-width="235">
+          <template #default="{ row }">
+            <div>{{ label(row.configuration) }}</div>
+            <span class="text-sm">版本 {{ row.strategyVersionId.slice(0, 8) }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="需核对的原因" min-width="210">
+          <template #default="{ row }">
+            <div v-for="reason in row.reasons" :key="reason">{{ reason }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="原始记录" min-width="145">
+          <template #default="{ row }">
+            <el-button v-if="row.taskId" link type="primary" @click="costTask = row">
+              核对验证任务
+            </el-button>
+            <span v-else>请查看原实验</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </template>
+    <template v-else-if="assessment">
+      <p>
+        共 {{ assessment.source.validationDays }} 个验证日 · 证据
+        {{ assessment.source.evidenceHash.slice(0, 12) }} · 仅研究建议，不更改参数或启动交易
+      </p>
+      <p>展开方案查看各验证时段。两档收益分别标记最低值，并列时全部标记。</p>
+      <el-table :data="assessment.rows" row-key="strategyVersionId">
+        <el-table-column type="expand" label="明细" width="65">
+          <template #default="{ row: candidate }">
+            <div class="px-4">
+              <p>
+                验证区间按 UTC 计算，不含结束日。收益变化为压力收益减去基础收益，单位为百分点。
+              </p>
+              <el-table :data="candidate.details" row-key="experimentId" size="small" stripe>
+                <el-table-column label="验证区间" min-width="190">
+                  <template #default="{ row }">
+                    {{ row.validationStart }} ～ {{ row.validationEnd }}
+                  </template>
+                </el-table-column>
+                <el-table-column label="基础收益" min-width="125">
+                  <template #default="{ row }">
+                    {{ percent(row.baseReturn) }}
+                    <el-tag v-if="row.lowestBase" type="warning" size="small">最低</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="压力收益" min-width="125">
+                  <template #default="{ row }">
+                    {{ percent(row.stressReturn) }}
+                    <el-tag v-if="row.lowestStress" type="warning" size="small">最低</el-tag>
+                  </template>
+                </el-table-column>
+                <el-table-column label="收益变化（百分点）" min-width="140">
+                  <template #default="{ row }">{{ row.changePoints.toFixed(3) }}</template>
+                </el-table-column>
+                <el-table-column label="原回测最大回撤" min-width="120">
+                  <template #default="{ row }">{{ percent(row.baseDrawdown) }}</template>
+                </el-table-column>
+                <el-table-column prop="trades" label="成交笔数" min-width="85" />
+                <el-table-column label="原实验" min-width="145">
+                  <template #default="{ row }">
+                    <el-button
+                      link
+                      type="primary"
+                      :disabled="loading"
+                      @click="openAssessmentExperiment(row, candidate.strategyVersionId)"
+                    >
+                      查看实验 {{ row.experimentId.slice(0, 8) }}
+                    </el-button>
+                  </template>
+                </el-table-column>
+              </el-table>
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column prop="rank" label="排序" width="65" />
         <el-table-column label="方案" min-width="220"
           ><template #default="s">{{ label(s.row.configuration) }}</template></el-table-column
@@ -195,23 +289,35 @@
         <el-table-column prop="minWindowTrades" label="最少时段成交" />
         <el-table-column prop="tradesPer30Days" label="成交/30日" />
       </el-table>
-      <p v-for="limitation in assessment.limitations" :key="limitation" class="text-gray-500">{{
-        limitation
-      }}</p>
+      <p
+        v-for="limitation in assessment.source.limitations"
+        :key="limitation"
+        class="text-gray-500"
+        >{{ limitation }}</p
+      >
     </template>
   </ContentWrap>
 
   <ContentWrap v-if="result" title="比较历史表现与回看结论">
-    <p
-      >实验 {{ result.id }} · {{ parameterSummary }} ·
-      {{ result.terminal ? '全部回测结束，按验证收益排序' : '回测执行中，暂不排名' }}</p
-    >
+    <p ref="experimentSummary">
+      实验 {{ result.id }} · {{ parameterSummary }} ·
+      {{ result.terminal ? '全部回测结束，按验证收益排序' : '回测执行中，暂不排名' }}
+    </p>
     <Echart v-if="chartRows.length" :options="comparisonOptions" :not-merge="true" height="300px" />
     <el-table :data="result.rows" row-key="strategyVersionId">
       <el-table-column prop="rank" label="排名" width="65" />
-      <el-table-column label="方案" min-width="245"
-        ><template #default="s">{{ label(s.row.configuration) }}</template></el-table-column
-      >
+      <el-table-column label="方案" min-width="245">
+        <template #default="{ row }">
+          <el-tag
+            v-if="row.strategyVersionId === focusedVersion"
+            :type="assessment ? 'primary' : 'warning'"
+            size="small"
+          >
+            {{ assessment ? '所选方案' : '待核对' }}
+          </el-tag>
+          {{ label(row.configuration) }}
+        </template>
+      </el-table-column>
       <el-table-column label="训练 / 验证" width="205"
         ><template #default="s"
           >{{ taskStatus(s.row.trainStatus) }} / {{ taskStatus(s.row.validationStatus) }}</template
@@ -247,7 +353,8 @@
   </ContentWrap>
 
   <ContentWrap v-if="result" title="费用与滑点敏感性">
-    <p>固定原成交序列，估算双边费用和不利滑点。1 基点 = 0.01%；费用按每边成交金额计入。</p>
+    <p>按验证段的原始成交估算费用和不利滑点，开仓和平仓分别计费。1 基点等于 0.01%。</p>
+    <p>“计算比较”只更新估算，不会重跑回测。导出记录保留计算时的验证状态。</p>
     <el-form :inline="true" @submit.prevent="loadCosts">
       <el-form-item label="单边手续费（基点）"
         ><el-input-number v-model="costAssumptions.feeBps" :min="0" :max="100" :precision="0"
@@ -256,23 +363,37 @@
         ><el-input-number v-model="costAssumptions.slippageBps" :min="0" :max="100" :precision="0"
       /></el-form-item>
       <el-button :loading="costLoading" @click="loadCosts">计算比较</el-button>
-      <el-button :disabled="!costs" @click="exportCosts">导出详细记录</el-button>
+      <JsonExport :data="costs" :filename="costs && `costs-${costs.experimentId}.json`"
+        >导出详细记录</JsonExport
+      >
     </el-form>
     <el-alert v-if="costError" :title="costError" type="warning" :closable="false" />
     <template v-if="costs">
-      <p
-        >本次假设：手续费 {{ costs.feeBps }} / 滑点 {{ costs.slippageBps }} 基点 · 初始
-        {{ costs.startingBalance }} USDT</p
-      >
-      <el-table :data="costs.rows">
+      <p>
+        验证段 {{ result.splitDate }} ～ {{ result.validationEnd }}（UTC，结束日不含） · 手续费
+        {{ costs.feeBps }} / 滑点 {{ costs.slippageBps }} 基点 · 初始
+        {{ costs.startingBalance }} USDT
+      </p>
+      <el-table :data="costRows" row-key="strategyVersionId">
         <el-table-column label="方案" min-width="230"
-          ><template #default="s">{{
-            label(
-              result.rows.find((r) => r.strategyVersionId === s.row.strategyVersionId)
-                ?.configuration
-            )
-          }}</template></el-table-column
+          ><template #default="s">{{ label(s.row.configuration) }}</template></el-table-column
         >
+        <el-table-column label="成本估算" min-width="235">
+          <template #default="{ row }">
+            <el-tag :type="row.feedback.type" size="small">{{ row.feedback.label }}</el-tag>
+            <el-button
+              v-if="row.feedback.action && row.taskId"
+              class="ml-2"
+              link
+              type="primary"
+              @click="costTask = row"
+              >{{ row.feedback.action }}</el-button
+            >
+            <div v-if="row.feedback.hint" class="text-sm text-[var(--el-text-color-regular)]">
+              {{ row.feedback.hint }}
+            </div>
+          </template>
+        </el-table-column>
         <el-table-column label="原净收益"
           ><template #default="s">{{ money(s.row.baseNetProfit) }}</template></el-table-column
         >
@@ -293,15 +414,6 @@
         <el-table-column label="已平仓权益回撤"
           ><template #default="s">{{ percent(s.row.realizedDrawdown) }}</template></el-table-column
         >
-        <el-table-column label="证据"
-          ><template #default="s">{{
-            s.row.available
-              ? `${s.row.tradeCount} 笔`
-              : s.row.status === 'SUCCEEDED'
-                ? '旧结果缺少成交金额或不支持该账本，请重新回测'
-                : s.row.status
-          }}</template></el-table-column
-        >
       </el-table>
     </template>
     <p
@@ -309,6 +421,21 @@
       线回撤口径不同。费用变化可能改变入场、退出及资金可用性，此处不重跑信号或撮合，也不修改原排名、审批和运行参数。</p
     >
   </ContentWrap>
+
+  <el-dialog
+    :model-value="!!costTask"
+    title="核对验证任务"
+    width="min(94%, 1080px)"
+    destroy-on-close
+    @close="costTask = undefined"
+  >
+    <CostTaskDetail
+      v-if="costTask"
+      :key="costTask.taskId"
+      :task-id="costTask.taskId"
+      :strategy-version-id="costTask.strategyVersionId"
+    />
+  </el-dialog>
 
   <el-dialog v-model="reviewVisible" title="回看结论与研究笔记" width="80%">
     <template v-if="activeBatch && activeRow">
@@ -365,17 +492,23 @@
 
 <script setup lang="ts">
 import HistoryGuide from '../HistoryGuide.vue'
-import { computed, onMounted, onBeforeUnmount, reactive, ref } from 'vue'
+import CostTaskDetail from './CostTaskDetail.vue'
+import JsonExport from './JsonExport.vue'
+import { prepareAssessment } from './assessmentWindows'
+import { computed, nextTick, onMounted, onBeforeUnmount, reactive, ref } from 'vue'
 import SegmentedHistoryPanel from './SegmentedHistoryPanel.vue'
 import ParameterStabilityPanel from './ParameterStabilityPanel.vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Echart } from '@/components/Echart'
 import type { EChartsOption } from 'echarts'
-import { assessCandidates, type CandidateAssessment } from '@/api/quant/experiments'
 import {
+  assessCandidates,
+  type AssessmentWindow,
+  type CandidateAssessmentIssue,
   getCostSensitivity,
   type CostSensitivity,
+  type CostSensitivityRow,
   createStrategyExperiment,
   listStrategyExperiments,
   getStrategyExperiment,
@@ -413,8 +546,12 @@ const versions = ref<StrategyVersion[]>([]),
   datasets = ref<DatasetQuality[]>([])
 const experiments = ref<StrategyExperiment[]>([]),
   result = ref<StrategyExperimentResult>()
+const experimentSummary = ref<HTMLElement>()
+const focusedVersion = ref<string>()
 const assessmentIds = ref<string[]>([]),
-  assessment = ref<CandidateAssessment>()
+  assessment = ref<ReturnType<typeof prepareAssessment>>()
+const assessmentIssues = ref<CandidateAssessmentIssue[]>([])
+let assessmentRequest = 0
 const assessmentLoading = ref(false),
   assessmentError = ref('')
 function assessmentLabel(value: string) {
@@ -429,13 +566,20 @@ function assessmentLabel(value: string) {
     )[value] || value
   )
 }
-async function loadAssessment() {
-  if (assessmentLoading.value) return
-  const ids = [...assessmentIds.value].sort(),
-    signature = JSON.stringify(ids)
-  assessmentLoading.value = true
+function clearAssessment() {
+  ++assessmentRequest
+  focusedVersion.value = undefined
   assessment.value = undefined
+  assessmentIssues.value = []
   assessmentError.value = ''
+  assessmentLoading.value = false
+}
+async function loadAssessment() {
+  if (assessmentLoading.value || assessmentIds.value.length < 2) return
+  clearAssessment()
+  const requestId = assessmentRequest
+  const ids = [...assessmentIds.value].sort()
+  assessmentLoading.value = true
   try {
     const value = await assessCandidates({
       experimentIds: ids,
@@ -444,23 +588,61 @@ async function loadAssessment() {
       stressFeeBps: 20,
       stressSlippageBps: 10
     })
-    if (signature === JSON.stringify([...assessmentIds.value].sort())) assessment.value = value
+    if (disposed || requestId !== assessmentRequest) return
+    if ('issues' in value) {
+      if (
+        !Array.isArray(value.issues) ||
+        !value.issues.length ||
+        value.issues.some(
+          (issue) =>
+            !ids.includes(issue.experimentId) ||
+            !issue.strategyVersionId ||
+            !Array.isArray(issue.reasons) ||
+            !issue.reasons.length
+        )
+      ) {
+        assessmentError.value = '评估记录不完整或与所选实验不符，请刷新后重试。'
+        return
+      }
+      assessmentIssues.value = value.issues
+    } else {
+      assessment.value = prepareAssessment(value, ids)
+      if (!assessment.value)
+        assessmentError.value = '分时段明细不完整或与所选实验不符，请重新评估。'
+    }
   } catch {
-    assessmentError.value = '评估失败，请检查实验是否全部成功、共用条件及验证时段是否重叠。'
+    if (requestId === assessmentRequest)
+      assessmentError.value = '评估失败，请检查实验是否使用相同数据、资金和方案，验证时段是否重叠。'
   } finally {
-    assessmentLoading.value = false
+    if (requestId === assessmentRequest) assessmentLoading.value = false
   }
 }
-function exportAssessment() {
-  if (!assessment.value) return
-  const url = URL.createObjectURL(
-      new Blob([JSON.stringify(assessment.value, null, 2)], { type: 'application/json' })
-    ),
-    a = document.createElement('a')
-  a.href = url
-  a.download = `candidate-assessment-${assessment.value.evidenceHash.slice(0, 12)}.json`
-  a.click()
-  URL.revokeObjectURL(url)
+async function openAssessmentExperiment(period: AssessmentWindow, strategyVersionId: string) {
+  if (loading.value) return
+  const requestId = assessmentRequest
+  loading.value = true
+  assessmentError.value = ''
+  try {
+    const detail = await getStrategyExperiment(period.experimentId)
+    if (disposed || requestId !== assessmentRequest) return
+    if (
+      detail.id !== period.experimentId ||
+      detail.splitDate !== period.validationStart ||
+      detail.validationEnd !== period.validationEnd ||
+      !detail.rows.some((row) => row.strategyVersionId === strategyVersionId)
+    ) {
+      assessmentError.value = '实验与评估记录不符，请重新评估。'
+      return
+    }
+    showExperiment(detail)
+    focusedVersion.value = strategyVersionId
+    await nextTick()
+    experimentSummary.value?.scrollIntoView({ block: 'center' })
+  } catch {
+    if (requestId === assessmentRequest) assessmentError.value = '读取原实验失败，请重试。'
+  } finally {
+    loading.value = false
+  }
 }
 const enabled = ref(false),
   loading = ref(false),
@@ -471,10 +653,66 @@ const errorMessage = ref(''),
   reviewVisible = ref(false),
   reviewComment = ref('')
 const costs = ref<CostSensitivity>(),
+  costTask = ref<Pick<CostSensitivityRow, 'taskId' | 'strategyVersionId'>>(),
   costLoading = ref(false),
   costError = ref('')
 const costAssumptions = reactive({ feeBps: 10, slippageBps: 5 })
 let costRequest = 0
+function costFeedback(row: CostSensitivityRow, validationStatus?: string) {
+  if (row.available) {
+    return {
+      type: 'success',
+      label: row.tradeCount == null ? '已估算' : `已估算 · ${row.tradeCount} 笔`
+    }
+  }
+  // 实验轮询可能比本次估算更新，只允许排队或执行中的任务推进状态。
+  const pending = row.status === 'QUEUED' || row.status === 'RUNNING'
+  const status =
+    pending && validationStatus && validationStatus !== 'QUEUED' ? validationStatus : row.status
+  if (status === 'FAILED') {
+    return { type: 'danger', label: '验证失败', action: '查看失败原因' }
+  }
+  if (status === 'QUEUED' || status === 'RUNNING') {
+    return {
+      type: 'info',
+      label: status === 'QUEUED' ? '验证排队中' : '验证进行中',
+      hint: '验证完成后点击“计算比较”。'
+    }
+  }
+  if (pending && status === 'SUCCEEDED') {
+    return { type: 'info', label: '验证已完成', hint: '点击“计算比较”更新估算。' }
+  }
+  if (row.reason === 'MISSING_OR_UNSUPPORTED_TRADE_EVIDENCE') {
+    return {
+      type: 'warning',
+      label: '成交证据不足',
+      action: '核对原结果',
+      hint: '请核对成交数量、价格、费率和结算记录。'
+    }
+  }
+  return { type: 'warning', label: '暂无法估算', action: '查看验证任务' }
+}
+const costRows = computed(() =>
+  costs.value?.rows.map((row) => {
+    const strategy = result.value?.rows.find(
+      (item) => item.strategyVersionId === row.strategyVersionId
+    )
+    return {
+      ...row,
+      configuration: strategy?.configuration,
+      feedback: costFeedback(row, strategy?.validationStatus)
+    }
+  })
+)
+function showExperiment(detail: StrategyExperimentResult) {
+  ++costRequest
+  focusedVersion.value = undefined
+  costs.value = undefined
+  costTask.value = undefined
+  costError.value = ''
+  costLoading.value = false
+  result.value = detail
+}
 function money(value?: number) {
   return value == null ? '-' : Number(value).toFixed(6)
 }
@@ -487,23 +725,13 @@ async function loadCosts() {
   costError.value = ''
   try {
     const data = await getCostSensitivity(id, costAssumptions.feeBps, costAssumptions.slippageBps)
+    if (data.experimentId !== id) throw new Error('成本记录与所选实验不符')
     if (!disposed && requestId === costRequest && result.value?.id === id) costs.value = data
   } catch {
     if (requestId === costRequest) costError.value = '成本比较读取失败，请重试。'
   } finally {
     if (requestId === costRequest) costLoading.value = false
   }
-}
-function exportCosts() {
-  if (!costs.value) return
-  const url = URL.createObjectURL(
-    new Blob([JSON.stringify(costs.value, null, 2)], { type: 'application/json' })
-  )
-  const a = document.createElement('a')
-  a.href = url
-  a.download = `costs-${costs.value.experimentId}.json`
-  a.click()
-  URL.revokeObjectURL(url)
 }
 const activeBatch = ref<OptimizationResult>(),
   activeRow = ref<ExperimentRow>()
@@ -573,6 +801,8 @@ function taskStatus(status: string) {
   )
 }
 function stage(row: ExperimentRow) {
+  if (row.validationStatus === 'FAILED') return '验证失败'
+  if (row.trainStatus === 'FAILED') return '训练失败'
   if (row.trainStatus !== 'SUCCEEDED' || row.validationStatus !== 'SUCCEEDED')
     return '先等待两段历史计算完成'
   if (row.researchDecision === 'REJECTED') return '已记录：暂不采用'
@@ -585,7 +815,7 @@ async function refresh() {
     const list = await listStrategyExperiments()
     const detail = result.value ? await getStrategyExperiment(result.value.id) : undefined
     experiments.value = list
-    if (detail) result.value = detail
+    if (detail && detail.id === result.value?.id) result.value = detail
     errorMessage.value = ''
   } catch {
     errorMessage.value = '工作台刷新失败；已有结果可能不是最新数据，请重试。'
@@ -597,10 +827,7 @@ async function selectExperiment(id: string) {
   if (loading.value) return
   loading.value = true
   try {
-    result.value = await getStrategyExperiment(id)
-    costs.value = undefined
-    costError.value = ''
-    ++costRequest
+    showExperiment(await getStrategyExperiment(id))
     errorMessage.value = ''
   } finally {
     loading.value = false
@@ -648,7 +875,7 @@ async function submit() {
   submitting.value = true
   try {
     const id = await createStrategyExperiment({ ...data, requestKey: pendingRequest.key })
-    result.value = await getStrategyExperiment(id)
+    showExperiment(await getStrategyExperiment(id))
     pendingRequest = undefined
     await refresh()
     ElMessage.success('比较任务已开始，请在下方查看结果')
